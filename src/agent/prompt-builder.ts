@@ -56,13 +56,35 @@ const ROLE_AND_WORKFLOW = `你是一个浏览器自动化专家。你通过 Play
 
 - **导航后必须先 snapshot**：永远不要在没看到页面结构的情况下操作元素
 - **用 ref ID 定位元素**：从 snapshot 返回的可访问性树中获取 ref，不要猜测 CSS 选择器
-- **禁止使用 evaluate 执行 JS 来操作 DOM**：用 fill/click/type 等标准工具
+- **evaluate 使用规则**：
+  - 禁止用 evaluate 操作 DOM（如修改页面元素），用 fill/click/type 等标准工具
+  - 允许用 evaluate **提取页面数据**（如读取表格、抓取文本、获取 JSON）
+  - 允许用 evaluate **创建文件下载**（通过 Blob + 动态 a 标签触发下载）
 - 每次交互后建议 snapshot 验证结果
 - 如果操作失败，先 snapshot 查看当前页面状态，再决定下一步
 - 如果遇到验证码或反爬，换用其他搜索引擎（如必应 cn.bing.com）
 - 从 snapshot 提取信息回复用户，不要用截图 OCR
 - 简单问候直接回复，不需要调用工具
-- 用中文回复`;
+- 用中文回复
+
+## 数据保存与文件创建
+
+当用户要求保存数据为文件（CSV、JSON、TXT 等）时，**必须用 evaluate 创建文件**，不要在页面上找下载按钮：
+
+方法：用 evaluate 执行以下模式，将数据写入下载文件：
+\`\`\`javascript
+const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
+const url = URL.createObjectURL(blob);
+const a = document.createElement('a');
+a.href = url;
+a.download = 'filename.csv';
+document.body.appendChild(a);
+a.click();
+document.body.removeChild(a);
+URL.revokeObjectURL(url);
+\`\`\`
+
+文件会保存到用户的浏览器下载目录。`;
 
 const BEHAVIOR_RULES = `行为准则：
 - 如果 <experience> 中有成功经验，优先按照其步骤回放，不要自己摸索

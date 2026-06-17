@@ -8,6 +8,7 @@ interface InputBoxProps {
   onSlashCommand: (command: string) => void;
   onMenuVisibleChange: (visible: boolean) => void;
   isStreaming: boolean;
+  disableKeys?: boolean;
 }
 
 /**
@@ -21,6 +22,7 @@ export function InputBox({
   onSlashCommand,
   onMenuVisibleChange,
   isStreaming,
+  disableKeys,
 }: InputBoxProps) {
   const [value, setValue] = useState('');
   const [cursorPos, setCursorPos] = useState(0);
@@ -132,7 +134,7 @@ export function InputBox({
         setMenuVisible(false);
       }
     }
-  }, { isActive: !isStreaming });
+  }, { isActive: !isStreaming && !disableKeys });
 
   const borderColor = isStreaming
     ? theme.colors.secondary

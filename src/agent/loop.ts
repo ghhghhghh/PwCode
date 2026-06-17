@@ -36,6 +36,8 @@ export interface AgentCallbacks {
   onText?: (text: string) => void;
   onToolCall?: (name: string, input: Record<string, any>) => void;
   onToolResult?: (name: string, result: string, isError: boolean) => void;
+  /** 未截断的原始工具结果，用于解析 snapshot 等需要完整数据的场景 */
+  onToolResultRaw?: (name: string, resultText: string, isError: boolean) => void;
   onPlanUpdate?: (items: TodoItem[]) => void;
   onError?: (error: string) => void;
   onComplete?: (summary: AgentCompletionSummary) => void;
@@ -410,6 +412,7 @@ export class AgentLoop {
         }
 
         callbacks.onToolResult?.(tc.name, truncateForUI(resultText), isError);
+        callbacks.onToolResultRaw?.(tc.name, resultText, isError);
 
         // 将结果写入对话历史，下一轮 LLM 调用会看到
         this.messages.push({

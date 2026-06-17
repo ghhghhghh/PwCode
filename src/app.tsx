@@ -2,14 +2,20 @@ import React, { useState, useCallback, useRef, useEffect } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 import { theme } from './ui/theme.js';
 import { InputBox } from './ui/components/InputBox.js';
+import { ModelManager } from './ui/components/ModelManager.js';
+import { CommandPalette, getDefaultCommands, type Command } from './ui/components/CommandPalette.js';
+import { SLASH_COMMANDS } from './ui/components/SlashMenu.js';
 import type { PwCodeConfig } from './config/defaults.js';
 import type { MCPManager } from './mcp/manager.js';
 import type { MemoryManager } from './memory/manager.js';
 import { createLLMProvider, type LLMProvider, type Tool } from './agent/llm-provider.js';
 import { AgentLoop } from './agent/loop.js';
 import type { AgentCallbacks, AgentCompletionSummary } from './agent/loop.js';
-import { buildSystemPrompt } from './agent/prompt-builder.js';
 import { getConfigLoader } from './config/loader.js';
+import { parseSnapshotRefs, generatePlaywrightScript, type FlowStep, type Flow, type FlowElementInfo } from './flows/manager.js';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { homedir } from 'node:os';
 
 interface AppProps {
   config: PwCodeConfig;
@@ -20,7 +26,79 @@ interface AppProps {
 interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
+  timestamp: number;
 }
+
+// ─── 流程存储 ──────────────────────────────────────────────
+
+function getFlowsDir(config: PwCodeConfig): string {
+  return config.recording.storage_path.replace('~', homedir());
+}
+
+function saveFlowToDisk(config: PwCodeConfig, flow: Flow): void {
+  const dir = getFlowsDir(config);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${flow.name}.json`), JSON.stringify(flow, null, 2), 'utf-8');
+}
+
+function loadFlowFromDisk(config: PwCodeConfig, name: string): Flow | null {
+  const path = join(getFlowsDir(config), `${name}.json`);
+  if (!existsSync(path)) return null;
+  try { return JSON.parse(readFileSync(path, 'utf-8')); } catch { return null; }
+}
+
+function listFlowsFromDisk(config: PwCodeConfig): string[] {
+  const dir = getFlowsDir(config);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter(f => f.endsWith('.json')).map(f => f.replace('.json', ''));
+}
+
+function deleteFlowFromDisk(config: PwCodeConfig, name: string): boolean {
+  const path = join(getFlowsDir(config), `${name}.json`);
+  if (!existsSync(path)) return false;
+  try { unlinkSync(path); return true; } catch { return false; }
+}
+
+// ─── 会话存储 ──────────────────────────────────────────────
+
+function getSessionDir(): string {
+  return join(homedir(), '.pwcode', 'sessions');
+}
+
+const AUTO_SESSION_NAME = '_current';
+
+function saveSessionToDisk(name: string, messages: ChatMessage[]): void {
+  const dir = getSessionDir();
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${name}.json`), JSON.stringify(messages, null, 2), 'utf-8');
+}
+
+function loadSessionFromDisk(name: string): ChatMessage[] | null {
+  const path = join(getSessionDir(), `${name}.json`);
+  if (!existsSync(path)) return null;
+  try { return JSON.parse(readFileSync(path, 'utf-8')); } catch { return null; }
+}
+
+function listSessionsFromDisk(): string[] {
+  const dir = getSessionDir();
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter(f => f.endsWith('.json')).map(f => f.replace('.json', ''));
+}
+
+/** 自动保存当前会话到 _current.json */
+function autoSaveSession(messages: ChatMessage[]): void {
+  try { saveSessionToDisk(AUTO_SESSION_NAME, messages); } catch {}
+}
+
+/** 启动时恢复上次会话 */
+function autoRestoreSession(): ChatMessage[] {
+  const messages = loadSessionFromDisk(AUTO_SESSION_NAME);
+  return messages || [];
+}
+
+// ─── 导出代码生成 ──────────────────────────────────────────
+
+// ─── App 组件 ──────────────────────────────────────────────
 
 export function App({ config, mcpManager, memoryManager }: AppProps) {
   const { exit } = useApp();
@@ -29,6 +107,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
   const [action, setAction] = useState('');
   const [scroll, setScroll] = useState(0);
   const [steps, setSteps] = useState(0);
+  const [totalToolCalls, setTotalToolCalls] = useState(0);
 
   // 模型菜单状态
   const [modelMenu, setModelMenu] = useState<{
@@ -37,13 +116,32 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     items: Array<{ label: string; value: string; provider: string; isCurrent: boolean }>;
   }>({ visible: false, selectedIndex: 0, items: [] });
 
+  // ModelManager 状态
+  const [showModelManager, setShowModelManager] = useState(false);
+
+  // CommandPalette 状态（Ctrl+K 触发）
+  const [paletteVisible, setPaletteVisible] = useState(false);
+  const [paletteFilter, setPaletteFilter] = useState('');
+
+  const paletteCommands: Command[] = getDefaultCommands();
+
   const historyRef = useRef<ChatMessage[]>([]);
   const llmRef = useRef<LLMProvider | null>(null);
   const toolsRef = useRef<Tool[]>([]);
   const abortRef = useRef(false);
   const agentRef = useRef<AgentLoop | null>(null);
+  const toolCallStack = useRef<FlowStep[]>([]);     // 当前任务的工具调用栈（用于 /save 和 /undo）
+  const actionUndoStack = useRef<FlowStep[]>([]);    // 可撤销的操作栈
+  const snapshotRefMap = useRef<Map<string, FlowElementInfo>>(new Map()); // snapshot ref → 元素信息缓存
 
   useEffect(() => { initLLM(); loadTools(); }, []);
+
+  // 每次消息变化时自动保存会话
+  useEffect(() => {
+    if (historyRef.current.length > 0) {
+      autoSaveSession(historyRef.current);
+    }
+  }, [msgList]);
 
   const initLLM = useCallback(async () => {
     try {
@@ -73,23 +171,25 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     } catch {}
   }, [mcpManager]);
 
-  const addMsg = useCallback((msg: ChatMessage) => {
-    historyRef.current.push(msg);
+  const addMsg = useCallback((msg: Omit<ChatMessage, 'timestamp'>) => {
+    const withTs = { ...msg, timestamp: Date.now() };
+    historyRef.current.push(withTs);
     setMsgList([...historyRef.current]);
     setScroll(0);
   }, []);
 
-  // ReAct 循环（通过 AgentLoop 驱动，支持 todo_write + 记忆 + 续行）
+  // ─── ReAct 循环 ────────────────────────────────────────
+
   const handleInput = useCallback(async (input: string) => {
     if (!llmRef.current) {
       addMsg({ role: 'system', content: '未配置模型，运行 /model 添加' });
       return;
     }
 
-    const startTime = Date.now();
     setStreaming(true);
     setSteps(0);
     abortRef.current = false;
+    toolCallStack.current = [];
     addMsg({ role: 'user', content: input });
 
     let currentSteps = 0;
@@ -100,7 +200,6 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         textBuffer += text;
       },
       onToolCall: (name: string, toolInput: Record<string, any>) => {
-        // 刷新文本缓冲
         if (textBuffer.trim()) {
           addMsg({ role: 'assistant', content: textBuffer.trim() });
           textBuffer = '';
@@ -108,11 +207,28 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         currentSteps++;
         setSteps(currentSteps);
         setAction(`${name}...`);
+        // 记录到工具调用栈（用于 /save 和 /undo），附带元素信息
+        const step: FlowStep = { tool: name, args: toolInput };
+        if (name.match(/click|fill|type/) && toolInput.ref) {
+          const elem = snapshotRefMap.current.get(String(toolInput.ref));
+          if (elem) step.element = elem;
+        }
+        toolCallStack.current.push(step);
+        actionUndoStack.current.push(step);
       },
       onToolResult: (name: string, result: string, isError: boolean) => {
         const prefix = isError ? '  [错误]' : '';
         addMsg({ role: 'system', content: `* ${name} ->${prefix} ${result}` });
         setAction('思考中...');
+      },
+      onToolResultRaw: (name: string, resultText: string, isError: boolean) => {
+        // 解析 snapshot 结果，缓存 ref → 元素信息映射
+        if (!isError && (name.includes('snapshot') || name.includes('visible_text'))) {
+          const refs = parseSnapshotRefs(resultText);
+          if (refs.size > 0) {
+            snapshotRefMap.current = refs;
+          }
+        }
       },
       onPlanUpdate: (items) => {
         const planLines = items.map(t => {
@@ -125,7 +241,6 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         addMsg({ role: 'system', content: `[错误] ${error}` });
       },
       onComplete: (summary: AgentCompletionSummary) => {
-        // 刷新剩余文本
         if (textBuffer.trim()) {
           addMsg({ role: 'assistant', content: textBuffer.trim() });
           textBuffer = '';
@@ -133,6 +248,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         const duration = (summary.totalDuration / 1000).toFixed(1);
         setAction('');
         setStreaming(false);
+        setTotalToolCalls(prev => prev + summary.totalToolCalls);
         if (summary.aborted) {
           addMsg({ role: 'system', content: `中断 (${duration}s)` });
         } else {
@@ -151,27 +267,26 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     await agent.execute(input, callbacks);
   }, [config, addMsg, mcpManager, memoryManager]);
 
-  // 斜杠命令
+  // ─── 斜杠命令 ──────────────────────────────────────────
+
   const handleSlash = useCallback(async (cmd: string) => {
     const parts = cmd.slice(1).split(/\s+/);
     const c = parts[0]?.toLowerCase();
     const args = parts.slice(1);
 
     switch (c) {
+      // ── 已有命令 ──
       case 'model':
         if (args[0]) {
           config.model.default = args[0];
           addMsg({ role: 'system', content: `已切换: ${args[0]}` });
           await initLLM();
         } else {
-          // 构建模型菜单
           const items: Array<{ label: string; value: string; provider: string; isCurrent: boolean }> = [];
           for (const [pk, pc] of Object.entries(config.model.providers)) {
             for (const m of pc.models) {
               items.push({
-                label: `${m}  (${pk})`,
-                value: m,
-                provider: pk,
+                label: `${m}  (${pk})`, value: m, provider: pk,
                 isCurrent: m === config.model.default && pk === config.model.provider,
               });
             }
@@ -181,11 +296,30 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         break;
 
       case 'help':
-        addMsg({ role: 'system', content: '/help /model /status /config' });
-        break;
-
-      case 'status':
-        addMsg({ role: 'system', content: `${config.model.provider}/${config.model.default} | ${toolsRef.current.length} tools` });
+        addMsg({ role: 'system', content: [
+          '可用命令:',
+          '  /status              显示状态（模型、工具、URL、记忆）',
+          '  /model [名称]        切换模型',
+          '  /manage              模型管理（添加/删除/更新Key）',
+          '  /config              重载配置',
+          '  /show snapshot       获取页面快照',
+          '  /show screenshot     截图',
+          '  /save <名称>         保存上次任务为流程',
+          '  /replay <名称>       回放流程（无需 LLM）',
+          '  /export <名称> [ts|py]  导出流程为脚本',
+          '  /flows [list|delete|show]  管理流程',
+          '  /undo                撤销上一步操作',
+          '  /pause               暂停执行',
+          '  /resume              继续执行',
+          '  /user <内容>         记录用户偏好',
+          '  /env <内容>          记录环境信息',
+          '  /remember            手动存入工作记忆',
+          '  /save-session [名称] 保存对话会话',
+          '  /load-session <名称> 加载会话',
+          '  /init                重新初始化配置',
+          '',
+          '快捷键: Ctrl+K 命令面板 | Esc 中断 | PgUp/PgDn 滚动',
+        ].join('\n') });
         break;
 
       case 'config':
@@ -193,18 +327,373 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
           const loader = getConfigLoader();
           Object.assign(config, loader.load());
           await initLLM();
+          loadTools();
           addMsg({ role: 'system', content: '配置已重载' });
         } catch (e: any) {
           addMsg({ role: 'system', content: `重载失败: ${e.message}` });
         }
         break;
 
-      default:
-        addMsg({ role: 'system', content: `未知: /${c}` });
-    }
-  }, [config, initLLM, addMsg]);
+      case 'status': {
+        const ctx = memoryManager.getContext();
+        const urlMatch = ctx.match(/current_url:\s*(.+)/);
+        const url = urlMatch ? urlMatch[1].trim() : '无';
+        const skills = memoryManager.listSkills();
+        addMsg({ role: 'system', content: [
+          `模型: ${config.model.provider}/${config.model.default}`,
+          `工具: ${toolsRef.current.length} 个可用`,
+          `累计调用: ${totalToolCalls} 次`,
+          `当前URL: ${url}`,
+          `技能: ${skills.length} 个 (${skills.join(', ') || '无'})`,
+        ].join('\n') });
+        break;
+      }
 
-  // 模型菜单键盘（独立 useInput，用 isActive 控制）
+      // ── 页面操作 ──
+      case 'show': {
+        const mode = args[0] || 'snapshot';
+        if (streaming) { addMsg({ role: 'system', content: '执行中，请稍后' }); break; }
+        addMsg({ role: 'system', content: `获取${mode === 'screenshot' ? '截图' : '快照'}...` });
+        try {
+          const toolName = mode === 'screenshot' ? 'playwright_screenshot' : 'playwright_snapshot';
+          const result = await mcpManager.callTool(toolName, {});
+          let text = '';
+          if (result?.content && Array.isArray(result.content)) {
+            text = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
+          } else {
+            text = JSON.stringify(result);
+          }
+          addMsg({ role: 'system', content: text.length > 500 ? text.slice(0, 500) + '...' : text });
+        } catch (e: any) {
+          addMsg({ role: 'system', content: `获取失败: ${e.message}` });
+        }
+        break;
+      }
+
+      // ── 流程管理 ──
+      case 'save': {
+        const name = args[0];
+        if (!name) { addMsg({ role: 'system', content: '用法: /save <流程名称>' }); break; }
+        if (toolCallStack.current.length === 0) {
+          addMsg({ role: 'system', content: '没有可保存的工具调用。先执行一个任务，然后用 /save 保存。' });
+          break;
+        }
+        const flow: Flow = {
+          name,
+          description: `由 ${toolCallStack.current.length} 步组成`,
+          steps: [...toolCallStack.current],
+          created: new Date().toISOString(),
+        };
+        try {
+          saveFlowToDisk(config, flow);
+          addMsg({ role: 'system', content: `流程 "${name}" 已保存 (${flow.steps.length} 步)。\n用 /replay ${name} 回放，或 /export ${name} 导出脚本。` });
+        } catch (e: any) {
+          addMsg({ role: 'system', content: `保存失败: ${e.message}` });
+        }
+        break;
+      }
+
+      case 'replay': {
+        const name = args[0];
+        if (!name) { addMsg({ role: 'system', content: '用法: /replay <流程名称>' }); break; }
+        if (streaming) { addMsg({ role: 'system', content: '正在执行其他任务，请稍后' }); break; }
+        const flow = loadFlowFromDisk(config, name);
+        if (!flow) { addMsg({ role: 'system', content: `流程 "${name}" 不存在。用 /flows 查看可用流程。` }); break; }
+        addMsg({ role: 'system', content: `开始回放 "${name}" (${flow.steps.length} 步)...` });
+        setStreaming(true);
+        let ok = 0;
+        let fail = 0;
+        for (let i = 0; i < flow.steps.length; i++) {
+          const step = flow.steps[i];
+          setAction(`回放 ${i + 1}/${flow.steps.length}: ${step.tool}`);
+          try {
+            const result = await mcpManager.callTool(step.tool, step.args);
+            let brief = '';
+            if (result?.content && Array.isArray(result.content)) {
+              brief = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
+            }
+            brief = brief.length > 80 ? brief.slice(0, 80) + '...' : brief;
+            addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> ${brief}` });
+            ok++;
+          } catch (e: any) {
+            addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> [错误] ${e.message}` });
+            fail++;
+            break;
+          }
+        }
+        setAction('');
+        setStreaming(false);
+        addMsg({ role: 'system', content: `回放完成: ${ok} 成功${fail > 0 ? `, ${fail} 失败` : ''}` });
+        break;
+      }
+
+      case 'export': {
+        const rawName = args[0];
+        if (!rawName) { addMsg({ role: 'system', content: '用法: /export <流程名> [ts|py]\n示例: /export demo py\n也可: /export demo.py' }); break; }
+
+        // 自动识别 .py/.ts 后缀
+        let flowName = rawName;
+        let lang = args[1] || 'ts';
+        if (rawName.endsWith('.py')) { flowName = rawName.slice(0, -3); lang = 'py'; }
+        else if (rawName.endsWith('.ts')) { flowName = rawName.slice(0, -3); lang = 'ts'; }
+
+        const flow = loadFlowFromDisk(config, flowName);
+        if (!flow) {
+          const available = listFlowsFromDisk(config);
+          if (available.length === 0) {
+            addMsg({ role: 'system', content: `没有已保存的流程。先执行任务，然后用 /save <名称> 保存。` });
+          } else {
+            addMsg({ role: 'system', content: `流程 "${flowName}" 不存在。可用流程: ${available.join(', ')}` });
+          }
+          break;
+        }
+        const code = generatePlaywrightScript(flow, lang);
+        const ext = lang === 'py' ? 'py' : 'ts';
+        const outPath = join(getFlowsDir(config), `${flowName}.${ext}`);
+        try {
+          writeFileSync(outPath, code, 'utf-8');
+          addMsg({ role: 'system', content: `已导出 ${lang} 脚本: ${outPath}\n${flow.steps.length} 步` });
+        } catch (e: any) {
+          addMsg({ role: 'system', content: `导出失败: ${e.message}` });
+        }
+        break;
+      }
+
+      case 'flows': {
+        const sub = args[0] || 'list';
+        const flowName = args[1];
+        if (sub === 'list' || sub === 'ls') {
+          const names = listFlowsFromDisk(config);
+          if (names.length === 0) {
+            addMsg({ role: 'system', content: '没有已保存的流程。执行任务后用 /save <名称> 保存。' });
+          } else {
+            const lines = names.map(n => {
+              const f = loadFlowFromDisk(config, n);
+              return f ? `  ${f.name}  (${f.steps.length} 步, ${f.created.slice(0, 10)})` : `  ${n}`;
+            });
+            addMsg({ role: 'system', content: `已保存的流程 (${names.length}):\n${lines.join('\n')}` });
+          }
+        } else if (sub === 'delete' || sub === 'rm') {
+          if (!flowName) { addMsg({ role: 'system', content: '用法: /flows delete <名称>' }); break; }
+          if (deleteFlowFromDisk(config, flowName)) {
+            addMsg({ role: 'system', content: `已删除: ${flowName}` });
+          } else {
+            addMsg({ role: 'system', content: `流程 "${flowName}" 不存在` });
+          }
+        } else if (sub === 'show') {
+          if (!flowName) { addMsg({ role: 'system', content: '用法: /flows show <名称>' }); break; }
+          const f = loadFlowFromDisk(config, flowName);
+          if (!f) { addMsg({ role: 'system', content: `流程 "${flowName}" 不存在` }); break; }
+          const stepLines = f.steps.map((s, i) => `  ${i + 1}. ${s.tool}(${JSON.stringify(s.args).slice(0, 60)})`);
+          addMsg({ role: 'system', content: `流程: ${f.name}\n${stepLines.join('\n')}` });
+        } else {
+          addMsg({ role: 'system', content: '用法: /flows [list|delete|show] [名称]' });
+        }
+        break;
+      }
+
+      // ── 操作控制 ──
+      case 'undo': {
+        if (streaming) { addMsg({ role: 'system', content: '执行中无法撤销' }); break; }
+        const last = actionUndoStack.current.pop();
+        if (!last) { addMsg({ role: 'system', content: '没有可撤销的操作' }); break; }
+        addMsg({ role: 'system', content: `撤销: ${last.tool}(${JSON.stringify(last.args).slice(0, 60)})` });
+        try {
+          if (last.tool.includes('navigate')) {
+            await mcpManager.callTool('playwright_evaluate', { expression: 'history.back()' });
+            addMsg({ role: 'system', content: '  已后退一页' });
+          } else if (last.tool.includes('fill') && (last.args.ref || last.args.selector)) {
+            const ref = last.args.ref || last.args.selector;
+            await mcpManager.callTool('playwright_fill', { ref, value: '' });
+            addMsg({ role: 'system', content: `  已清空: ${ref}` });
+          } else if (last.tool.includes('click')) {
+            addMsg({ role: 'system', content: '  点击操作无法自动撤销，请手动处理' });
+          } else {
+            addMsg({ role: 'system', content: `  ${last.tool} 操作无法自动撤销` });
+          }
+        } catch (e: any) {
+          addMsg({ role: 'system', content: `  撤销失败: ${e.message}` });
+        }
+        break;
+      }
+
+      case 'pause': {
+        if (!streaming) { addMsg({ role: 'system', content: '当前没有正在执行的任务' }); break; }
+        abortRef.current = true;
+        agentRef.current?.stop();
+        addMsg({ role: 'system', content: '已暂停。用 /resume 继续或输入新指令。' });
+        break;
+      }
+
+      case 'resume': {
+        addMsg({ role: 'system', content: '提示: 直接输入剩余任务描述即可继续，AgentLoop 会自动衔接上下文。' });
+        break;
+      }
+
+      // ── 记忆管理 ──
+      case 'user': {
+        const content = args.join(' ');
+        if (!content) { addMsg({ role: 'system', content: '用法: /user <你想记住的用户偏好>' }); break; }
+        memoryManager.saveUserPreference(content);
+        addMsg({ role: 'system', content: `已保存到 USER.md: ${content}` });
+        break;
+      }
+
+      case 'env': {
+        const content = args.join(' ');
+        if (!content) { addMsg({ role: 'system', content: '用法: /env <你想记录的环境信息>' }); break; }
+        memoryManager.saveEnvInfo(content);
+        addMsg({ role: 'system', content: `已保存到 ENV.md: ${content}` });
+        break;
+      }
+
+      case 'remember': {
+        const skills = memoryManager.listSkills();
+        addMsg({ role: 'system', content: `当前记忆状态:\n  技能: ${skills.length} 个 (${skills.join(', ') || '无'})\n  工作记忆已注入系统提示词\n  情景记忆自动记录已完成任务` });
+        break;
+      }
+
+      // ── 会话持久化 ──
+      case 'save-session': {
+        const sessionName = args[0] || `session_${new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-')}`;
+        try {
+          saveSessionToDisk(sessionName, historyRef.current);
+          addMsg({ role: 'system', content: `会话已保存: ${sessionName} (${historyRef.current.length} 条消息)\n用 /load-session ${sessionName} 恢复。` });
+        } catch (e: any) {
+          addMsg({ role: 'system', content: `保存失败: ${e.message}` });
+        }
+        break;
+      }
+
+      case 'load-session': {
+        const sessionName = args[0];
+        if (!sessionName) {
+          const sessions = listSessionsFromDisk();
+          if (sessions.length === 0) {
+            addMsg({ role: 'system', content: '没有已保存的会话。用 /save-session [名称] 保存。' });
+          } else {
+            addMsg({ role: 'system', content: `已保存的会话:\n${sessions.map(s => `  ${s}`).join('\n')}` });
+          }
+          break;
+        }
+        const loaded = loadSessionFromDisk(sessionName);
+        if (!loaded) { addMsg({ role: 'system', content: `会话 "${sessionName}" 不存在` }); break; }
+        historyRef.current = loaded;
+        setMsgList(loaded);
+        setScroll(0);
+        addMsg({ role: 'system', content: `已加载会话: ${sessionName} (${loaded.length} 条消息)` });
+        break;
+      }
+
+      // ── 初始化 ──
+      case 'init': {
+        try {
+          const loader = getConfigLoader();
+          loader.load(); // 触发默认配置创建
+          addMsg({ role: 'system', content: '配置已初始化。配置文件: ~/.pwcode/config.yaml\n用 /config 重载，或 /model 切换模型。' });
+        } catch (e: any) {
+          addMsg({ role: 'system', content: `初始化失败: ${e.message}` });
+        }
+        break;
+      }
+
+      case 'manage':
+        setShowModelManager(true);
+        break;
+
+      default:
+        addMsg({ role: 'system', content: `未知命令: /${c}。输入 /help 查看可用命令。` });
+    }
+  }, [config, initLLM, addMsg, streaming, totalToolCalls, mcpManager, memoryManager, loadTools]);
+
+  // ─── ModelManager 回调 ──────────────────────────────────
+
+  const handleModelSelect = useCallback(async (provider: string, model: string) => {
+    config.model.default = model;
+    config.model.provider = provider;
+    await initLLM();
+    loadTools();
+    addMsg({ role: 'system', content: `已切换: ${provider}/${model}` });
+  }, [config, initLLM, addMsg, loadTools]);
+
+  const handleModelAdd = useCallback(async (provider: string, baseUrl: string, apiKey: string, model: string) => {
+    if (!config.model.providers[provider]) {
+      config.model.providers[provider] = { base_url: baseUrl, models: [] };
+    }
+    const p = config.model.providers[provider];
+    p.base_url = baseUrl;
+    if (apiKey) p.api_key = apiKey;
+    if (!p.models.includes(model)) p.models.push(model);
+    config.model.default = model;
+    config.model.provider = provider;
+    try {
+      getConfigLoader().save(config);
+    } catch {}
+    await initLLM();
+    loadTools();
+    addMsg({ role: 'system', content: `已添加并切换: ${provider}/${model}` });
+  }, [config, initLLM, addMsg, loadTools]);
+
+  const handleModelDelete = useCallback((provider: string, model: string) => {
+    const p = config.model.providers[provider];
+    if (p) {
+      p.models = p.models.filter(m => m !== model);
+      if (config.model.default === model && config.model.provider === provider) {
+        // 切换到第一个可用模型
+        const allModels = Object.entries(config.model.providers).flatMap(([pk, pc]) =>
+          pc.models.map(m => ({ provider: pk, model: m }))
+        );
+        if (allModels.length > 0) {
+          config.model.provider = allModels[0].provider;
+          config.model.default = allModels[0].model;
+        }
+      }
+      try { getConfigLoader().save(config); } catch {}
+      addMsg({ role: 'system', content: `已删除模型: ${provider}/${model}` });
+    }
+  }, [config, addMsg]);
+
+  const handleModelUpdateKey = useCallback((provider: string, apiKey: string) => {
+    const p = config.model.providers[provider];
+    if (p) {
+      p.api_key = apiKey;
+      try { getConfigLoader().save(config); } catch {}
+      addMsg({ role: 'system', content: `已更新 ${provider} 的 API Key` });
+    }
+  }, [config, addMsg]);
+
+  // ─── CommandPalette 回调 ────────────────────────────────
+
+  const handlePaletteSelect = useCallback((command: Command) => {
+    setPaletteVisible(false);
+    setPaletteFilter('');
+    handleSlash(command.name);
+  }, [handleSlash]);
+
+  // Ctrl+K 打开命令面板
+  useInput((input, key) => {
+    if (key.ctrl && input === 'k') {
+      setPaletteVisible(prev => !prev);
+      setPaletteFilter('');
+    }
+  }, { isActive: !showModelManager });
+
+  // 命令面板过滤输入
+  useInput((input, key) => {
+    if (key.escape) {
+      setPaletteVisible(false);
+      setPaletteFilter('');
+      return;
+    }
+    if (key.backspace) {
+      setPaletteFilter(prev => prev.slice(0, -1));
+      return;
+    }
+    if (input && !key.ctrl && !key.meta) {
+      setPaletteFilter(prev => prev + input);
+    }
+  }, { isActive: paletteVisible });
+
   useInput((input, key) => {
     if (key.upArrow) {
       setModelMenu(prev => ({ ...prev, selectedIndex: Math.max(0, prev.selectedIndex - 1) }));
@@ -245,12 +734,28 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     if (key.pageDown) setScroll(s => Math.max(0, s - 15));
     if (key.upArrow) setScroll(s => s + 1);
     if (key.downArrow) setScroll(s => Math.max(0, s - 1));
-  }, { isActive: !streaming && !modelMenu.visible });
+  }, { isActive: !streaming && !modelMenu.visible && !showModelManager && !paletteVisible });
 
   const showCount = 20;
   const end = Math.max(0, msgList.length - scroll);
   const start = Math.max(0, end - showCount);
   const visible = msgList.slice(start, end);
+
+  // 模型管理器全屏模式
+  if (showModelManager) {
+    return (
+      <Box flexDirection="column" width="100%" height="100%">
+        <ModelManager
+          config={config}
+          onSelectModel={handleModelSelect}
+          onAddModel={handleModelAdd}
+          onDeleteModel={handleModelDelete}
+          onUpdateKey={handleModelUpdateKey}
+          onClose={() => setShowModelManager(false)}
+        />
+      </Box>
+    );
+  }
 
   return (
     <Box flexDirection="column" width="100%" height="100%">
@@ -258,7 +763,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       <Box flexDirection="column" flexGrow={1}>
         {visible.length === 0 ? (
           <Box justifyContent="center" flexGrow={1}>
-            <Text color={theme.colors.muted}>输入指令开始</Text>
+            <Text color={theme.colors.muted}>输入指令开始，/ 查看命令，Ctrl+K 命令面板</Text>
           </Box>
         ) : (
           visible.map((msg, i) => {
@@ -301,8 +806,19 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         </Box>
       )}
 
+      {/* 命令面板（Ctrl+K） */}
+      {paletteVisible && (
+        <CommandPalette
+          commands={paletteCommands}
+          filter={paletteFilter}
+          visible={paletteVisible}
+          onSelect={handlePaletteSelect}
+          onClose={() => { setPaletteVisible(false); setPaletteFilter(''); }}
+        />
+      )}
+
       {/* 动作行 */}
-      {(action || streaming) && !modelMenu.visible && (
+      {(action || streaming) && !modelMenu.visible && !paletteVisible && (
         <Box paddingX={1}>
           <Text color={theme.colors.secondary}>{action || '思考中...'}</Text>
           {steps > 0 && <Text color={theme.colors.muted}> | {steps} 工具调用</Text>}
@@ -316,14 +832,17 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
           onSlashCommand={handleSlash}
           onMenuVisibleChange={() => {}}
           isStreaming={streaming}
+          disableKeys={paletteVisible}
         />
       )}
 
-      {/* 状态栏 */}
-      <Box paddingX={1} justifyContent="space-between">
-        <Text color={theme.colors.muted}>{config.model.provider}/{config.model.default}</Text>
-        <Text color={theme.colors.muted}>{toolsRef.current.length} tools</Text>
-      </Box>
+      {/* 底部状态行 */}
+      {!modelMenu.visible && !showModelManager && (
+        <Box paddingX={1} justifyContent="space-between">
+          <Text color={theme.colors.muted}>{config.model.provider}/{config.model.default}</Text>
+          <Text color={theme.colors.muted}>{toolsRef.current.length} tools</Text>
+        </Box>
+      )}
     </Box>
   );
 }
