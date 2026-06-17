@@ -10,7 +10,6 @@ import type {
   Message,
   Tool,
   LLMEvent,
-  Plan,
 } from './llm-provider.js';
 
 export class OpenAIProvider implements LLMProvider {
@@ -176,40 +175,5 @@ export class OpenAIProvider implements LLMProvider {
       }
       yield { type: 'error', error: msg };
     }
-  }
-
-  async generatePlan(prompt: string): Promise<Plan> {
-    const systemPrompt = `你是一个浏览器自动化专家。用户的任务可能较复杂，请先给出一个分步计划，以 JSON 格式输出：
-{
-  "plan": [
-    { "id": "1", "description": "步骤描述", "status": "pending" },
-    ...
-  ]
-}
-只输出 JSON，不要其他内容。`;
-
-    const response = await this.client.chat.completions.create({
-      model: this.config.model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: this.config.max_tokens || 4096,
-      temperature: 0,
-    });
-
-    const content = response.choices[0]?.message?.content;
-    if (content) {
-      try {
-        const parsed = JSON.parse(content);
-        return { items: parsed.plan || [] };
-      } catch {
-        return {
-          items: [{ id: '1', description: prompt, status: 'pending' }],
-        };
-      }
-    }
-
-    return { items: [] };
   }
 }

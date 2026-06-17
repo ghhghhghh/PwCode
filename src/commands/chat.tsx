@@ -90,7 +90,6 @@ async function executeDirect(
 
   const agent = new AgentLoop(provider, mcpManager, memoryManager, {
     maxIterations: 20,
-    autoPlan: true,
     model: config.model.default,
     providerName: config.model.provider,
   });

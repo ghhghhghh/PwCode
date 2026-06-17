@@ -5,11 +5,11 @@
  * - AI 是调度员，MCP 工具是执行者
  * - 使用 MCPManager 动态获取工具列表，不硬编码
  * - 消息格式正确适配 Anthropic / OpenAI（由各 Provider 内部转换）
- * - 支持 TODO 拆解（长任务自动拆解为子步骤）
+ * - 支持 TODO 拆解（LLM 通过 todo_write 工具主动拆分子步骤）
  * - 集成记忆系统（任务型输入注入历史经验，闲聊不触发）
  * - 任务完成后自动写入情景记忆 + 技能提炼
  * - 上下文压缩防止 token 膨胀
- * - 同一轮多工具调用并行执行
+ * - 串行执行：每收到一个 tool_use 立即执行，结果回写后重新调用 LLM
  */
 
 import type {
@@ -26,7 +26,6 @@ import { buildSystemPrompt, isTaskInput, buildMemoryContext } from './prompt-bui
 
 export interface AgentConfig {
   maxIterations: number;
-  autoPlan: boolean;
   model: string;
   providerName: string;
   /** 上下文最大 token 预算（粗略估算，1 token ≈ 2 中文字 / 4 英文字符） */
@@ -79,7 +78,7 @@ export class AgentLoop {
   private memory: MemoryManager;
   private config: AgentConfig;
   private messages: Message[] = [];
-  private plan: TodoItem[] = [];
+  private todos: Array<{ description: string; status: string }> = [];
   private isRunning: boolean = false;
   private abortController: AbortController | null = null;
 
@@ -121,6 +120,7 @@ export class AgentLoop {
     this.taskHasError = false;
     this.taskErrorSummary = '';
     this.taskDomain = '';
+    this.todos = [];
 
     let success = true;
     let aborted = false;
@@ -151,12 +151,8 @@ export class AgentLoop {
 
       this.messages.push({ role: 'user', content: input });
 
-      // 3. 判断是否需要先做计划
-      if (this.config.autoPlan && this.shouldPlan(input)) {
-        await this.executeWithPlan(input, callbacks);
-      } else {
-        await this.executeReActLoop(callbacks);
-      }
+      // 3. 进入 ReAct 循环
+      await this.executeReActLoop(callbacks);
     } catch (error: any) {
       callbacks.onError?.(error.message);
       success = false;
@@ -213,43 +209,38 @@ export class AgentLoop {
   }
 
   /**
-   * 带计划的执行
-   */
-  private async executeWithPlan(input: string, callbacks: AgentCallbacks): Promise<void> {
-    const plan = await this.provider.generatePlan(input);
-    this.plan = plan.items;
-    callbacks.onPlanUpdate?.(this.plan);
-
-    for (const item of this.plan) {
-      if (!this.isRunning) break;
-
-      item.status = 'in_progress';
-      callbacks.onPlanUpdate?.([...this.plan]);
-
-      // 将子步骤作为指令追加到对话
-      this.messages.push({
-        role: 'user',
-        content: `现在执行计划步骤: ${item.description}`,
-      });
-      await this.executeReActLoop(callbacks);
-
-      item.status = 'completed';
-      callbacks.onPlanUpdate?.([...this.plan]);
-    }
-  }
-
-  /**
    * 核心 ReAct 循环（串行执行，照搬 browser-cli）
    * 每收到一个 tool_use 立即执行，结果写入对话后重新调用 LLM
    * 浏览器操作天然串行：必须先导航再操作，不能并行
    */
   private async executeReActLoop(callbacks: AgentCallbacks): Promise<void> {
     let iterations = 0;
+    let textOnlyCount = 0; // 连续纯文本响应计数（无 tool_use）
+    let overflowGranted = false; // 是否已授予额外迭代
+    let rateLimitCount = 0; // 连续限流计数
+    const MAX_TEXT_ONLY_CONTINUATIONS = 3;
+    const MAX_RATE_LIMIT_RETRIES = 5; // 最大限流重试次数
+    const OVERFLOW_BUFFER = 10; // 有活跃 todo 时额外允许的迭代数
     const signal = this.abortController?.signal;
 
     while (iterations < this.config.maxIterations && this.isRunning) {
       if (signal?.aborted) break;
       iterations++;
+
+      // 到达上限前一轮，检查是否有未完成的 todo => 注入完成提示并授予额外迭代
+      if (iterations === this.config.maxIterations - 1 && !overflowGranted) {
+        const hasActiveTodo = this.todos.some(t => t.status === 'pending' || t.status === 'in_progress');
+        if (hasActiveTodo) {
+          overflowGranted = true;
+          const remaining = this.todos.filter(t => t.status !== 'completed').map(t => t.description);
+          this.messages.push({
+            role: 'user',
+            content: `工具调用次数即将达到上限，请尽快完成剩余步骤: ${remaining.join('; ')}。如果无法继续，给出当前进度总结。`,
+          });
+          // 扩展上限
+          this.config.maxIterations += OVERFLOW_BUFFER;
+        }
+      }
 
       // 上下文压缩（在调 LLM 前执行）
       this.compressContextIfNeeded();
@@ -268,6 +259,7 @@ export class AgentLoop {
         // 收集本轮 LLM 输出
         let assistantText = '';
         let receivedToolCall: ToolCallInfo | null = null;
+        let rateLimitHit = false;
 
         for await (const event of stream) {
           if (!this.isRunning || signal?.aborted) break;
@@ -290,16 +282,42 @@ export class AgentLoop {
               // 收到工具调用就停止流，立即执行
               break;
 
-            case 'error':
-              callbacks.onError?.(event.error || '未知错误');
-              this.taskHasError = true;
-              this.taskErrorSummary = event.error || 'LLM 返回错误';
+            case 'error': {
+              const errMsg = event.error || '';
+              // 429 限流 => 标记重试，不当作致命错误
+              if (errMsg.includes('429') || errMsg.toLowerCase().includes('rate') || errMsg.toLowerCase().includes('too many')) {
+                rateLimitHit = true;
+              } else {
+                callbacks.onError?.(errMsg || '未知错误');
+                this.taskHasError = true;
+                this.taskErrorSummary = errMsg || 'LLM 返回错误';
+              }
               break;
+            }
           }
 
-          // 关键：收到 tool_use 就跳出流循环
-          if (receivedToolCall) break;
+          // 收到 tool_use 或限流都跳出流循环
+          if (receivedToolCall || rateLimitHit) break;
         }
+
+        // 限流重试：等待后 continue 下一轮
+        if (rateLimitHit && !signal?.aborted) {
+          rateLimitCount++;
+          if (rateLimitCount <= MAX_RATE_LIMIT_RETRIES) {
+            const delay = Math.min(5000 * Math.pow(2, rateLimitCount - 1), 30000);
+            callbacks.onText?.(`\n[限流 ${rateLimitCount}/${MAX_RATE_LIMIT_RETRIES}，等待 ${Math.round(delay / 1000)}s 后重试]\n`);
+            await new Promise(r => setTimeout(r, delay));
+            continue; // 重试本轮
+          }
+          // 重试耗尽
+          callbacks.onError?.('API 限流重试次数已耗尽');
+          this.taskHasError = true;
+          this.taskErrorSummary = '429 rate limit exceeded after retries';
+          break;
+        }
+
+        // 成功调用 => 重置限流计数
+        rateLimitCount = 0;
 
         // 构建 assistant 消息
         const assistantMsg: Message = {
@@ -311,10 +329,37 @@ export class AgentLoop {
         }
         this.messages.push(assistantMsg);
 
-        // 没有工具调用 => 对话轮次结束
+        // 没有工具调用 => 判断是否需要续行
         if (!receivedToolCall) {
+          textOnlyCount++;
+
+          // 优先级 1: 有未完成的 todo => 强制续行
+          const hasActiveTodo = this.todos.some(t => t.status === 'pending' || t.status === 'in_progress');
+          if (hasActiveTodo && textOnlyCount <= MAX_TEXT_ONLY_CONTINUATIONS) {
+            const nextPending = this.todos.find(t => t.status === 'pending');
+            const currentInProgress = this.todos.find(t => t.status === 'in_progress');
+            const hint = nextPending
+              ? `请继续执行 pending 步骤: "${nextPending.description}"。先标记为 in_progress，然后调用工具执行。`
+              : currentInProgress
+                ? `请继续执行 in_progress 步骤: "${currentInProgress.description}"。调用工具完成操作。`
+                : '任务尚未完成，请继续执行下一步。';
+            this.messages.push({ role: 'user', content: hint });
+            continue;
+          }
+
+          // 优先级 2: 无 todo 但文本像中间步骤 => 尝试续行
+          if (textOnlyCount <= MAX_TEXT_ONLY_CONTINUATIONS && this.looksLikeIntermediate(assistantText)) {
+            this.messages.push({
+              role: 'user',
+              content: '任务尚未完成，请继续执行下一步。调用工具完成剩余操作，不要只输出文字。',
+            });
+            continue;
+          }
           break;
         }
+
+        // 有工具调用 => 重置连续文本计数
+        textOnlyCount = 0;
 
         // 中断检查
         if (!this.isRunning || signal?.aborted) break;
@@ -333,6 +378,16 @@ export class AgentLoop {
         this.updateWorkingMemory(tc.name, tc.input);
 
         const { resultText, isError } = await this.executeToolCall(tc.name, tc.input);
+
+        // todo_write 后通知 UI 更新计划显示
+        if (tc.name === 'todo_write') {
+          const todoItems: TodoItem[] = this.todos.map((t, i) => ({
+            id: `todo_${i}`,
+            description: t.description,
+            status: t.status as 'pending' | 'in_progress' | 'completed',
+          }));
+          callbacks.onPlanUpdate?.(todoItems);
+        }
 
         // 回填详细步骤的结果
         const lastDetail = this.taskToolDetails[this.taskToolDetails.length - 1];
@@ -364,9 +419,23 @@ export class AgentLoop {
         });
 
       } catch (error: any) {
-        callbacks.onError?.(error.message);
+        const errMsg = error.message || '';
+        // 429 限流 => 重试
+        if ((errMsg.includes('429') || errMsg.toLowerCase().includes('rate') || errMsg.toLowerCase().includes('too many'))
+            && !signal?.aborted) {
+          rateLimitCount++;
+          if (rateLimitCount <= MAX_RATE_LIMIT_RETRIES) {
+            const delay = Math.min(5000 * Math.pow(2, rateLimitCount - 1), 30000);
+            callbacks.onText?.(`\n[限流 ${rateLimitCount}/${MAX_RATE_LIMIT_RETRIES}，等待 ${Math.round(delay / 1000)}s 后重试]\n`);
+            await new Promise(r => setTimeout(r, delay));
+            continue; // 重试本轮
+          }
+          callbacks.onError?.('API 限流重试次数已耗尽');
+        } else {
+          callbacks.onError?.(errMsg);
+        }
         this.taskHasError = true;
-        this.taskErrorSummary = error.message?.slice(0, 100) || '未知错误';
+        this.taskErrorSummary = errMsg.slice(0, 100) || '未知错误';
         break;
       } finally {
         // 清理流连接，释放 HTTP 资源
@@ -378,12 +447,50 @@ export class AgentLoop {
   }
 
   /**
+   * 判断 LLM 文本输出是否为中间步骤（任务未完成）
+   * 检测"现在XX"、"接下来"、"下一步"等未完成信号
+   */
+  private looksLikeIntermediate(text: string): boolean {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) return false;
+
+    // 明显的完成信号 => 不是中间步骤
+    const completionSignals = [
+      '已完成', '完成了', '任务完成', '全部完成', '搞定',
+      'done', 'completed', 'finished', 'all done',
+    ];
+    const lower = trimmed.toLowerCase();
+    for (const signal of completionSignals) {
+      if (lower.includes(signal)) return false;
+    }
+
+    // 未完成信号 => 是中间步骤
+    const continuationSignals = [
+      '现在', '接下来', '下一步', '然后', '继续', '还需',
+      '接下来要', '现在来', '现在需要', '马上', '准备',
+      '正在', '让我', '我来', '现在填写', '现在点击', '现在搜索',
+      'now', 'next', 'then', 'will now', 'let me', 'proceed',
+      'continuing', 'about to',
+    ];
+    for (const signal of continuationSignals) {
+      if (lower.includes(signal)) return true;
+    }
+
+    return false;
+  }
+
+  /**
    * 执行单个工具调用
    */
   private async executeToolCall(
     name: string,
     input: Record<string, any>,
   ): Promise<{ resultText: string; isError: boolean }> {
+    // 拦截内置 todo_write 工具
+    if (name === 'todo_write') {
+      return this.handleTodoWrite(input);
+    }
+
     try {
       const result = await this.mcpManager.callTool(name, input);
 
@@ -399,6 +506,47 @@ export class AgentLoop {
     } catch (error: any) {
       return { resultText: `工具调用失败: ${error.message}`, isError: true };
     }
+  }
+
+  /**
+   * 处理 todo_write 工具调用（LLM 驱动的任务拆解）
+   * 参照 claude-code-rev 模式：LLM 主动调用，返回续行提示
+   */
+  private handleTodoWrite(
+    input: Record<string, any>,
+  ): { resultText: string; isError: boolean } {
+    const todos = input.todos as Array<{ description: string; status: string }>;
+    if (!Array.isArray(todos) || todos.length === 0) {
+      return { resultText: '错误: todos 数组为空', isError: true };
+    }
+
+    this.todos = todos;
+
+    // 统计各状态数量
+    const pending = todos.filter(t => t.status === 'pending');
+    const inProgress = todos.filter(t => t.status === 'in_progress');
+    const completed = todos.filter(t => t.status === 'completed');
+
+    // 构建状态展示
+    const lines = todos.map(t => {
+      const mark = t.status === 'completed' ? '[x]' : t.status === 'in_progress' ? '[>]' : '[ ]';
+      return `  ${mark} ${t.description}`;
+    });
+
+    // 构建续行提示
+    let nudge = '';
+    if (pending.length > 0) {
+      const nextStep = pending[0].description;
+      nudge = `\n\n请继续执行下一个 pending 步骤: "${nextStep}"。开始前先用 todo_write 将其标记为 in_progress。`;
+    } else if (inProgress.length > 0) {
+      const currentStep = inProgress[0].description;
+      nudge = `\n\n请继续执行当前 in_progress 步骤: "${currentStep}"。完成后用 todo_write 标记为 completed。`;
+    } else {
+      nudge = '\n\n所有步骤已完成，请给出最终结果总结。';
+    }
+
+    const resultText = `任务清单已更新 (${completed.length}/${todos.length} 完成):\n${lines.join('\n')}${nudge}`;
+    return { resultText, isError: false };
   }
 
   /**
@@ -468,7 +616,7 @@ export class AgentLoop {
 
   private getTools(): Tool[] {
     try {
-      return this.mcpManager.getAllTools().map((t: any) => ({
+      const mcpTools = this.mcpManager.getAllTools().map((t: any) => ({
         name: t.name,
         description: t.description || '',
         input_schema: {
@@ -477,6 +625,36 @@ export class AgentLoop {
           required: t.inputSchema?.required || [],
         },
       }));
+
+      // 追加内置 todo_write 工具
+      mcpTools.push({
+        name: 'todo_write',
+        description: '创建或更新任务清单。用于多步骤任务时，将任务拆分为具体步骤，每完成一步更新状态。每次更新时提交完整列表。',
+        input_schema: {
+          type: 'object' as const,
+          properties: {
+            todos: {
+              type: 'array',
+              description: '任务列表（每次提交完整列表）',
+              items: {
+                type: 'object',
+                properties: {
+                  description: { type: 'string', description: '步骤描述' },
+                  status: {
+                    type: 'string',
+                    enum: ['pending', 'in_progress', 'completed'],
+                    description: '状态',
+                  },
+                },
+                required: ['description', 'status'],
+              },
+            },
+          },
+          required: ['todos'],
+        },
+      });
+
+      return mcpTools;
     } catch {
       return [];
     }
@@ -520,22 +698,11 @@ export class AgentLoop {
     return '';
   }
 
-  private shouldPlan(input: string): boolean {
-    const planKeywords = ['所有', '每个', '依次', '批量', '全部', '一系列', '分别'];
-    const hasPlanKeyword = planKeywords.some(kw => input.includes(kw));
-    const isLongTask = input.length > 100;
-    return hasPlanKeyword || isLongTask;
-  }
-
   stop(): void {
     this.isRunning = false;
     try {
       this.abortController?.abort();
     } catch { /* ignore */ }
-  }
-
-  getPlan(): TodoItem[] {
-    return this.plan;
   }
 }
 

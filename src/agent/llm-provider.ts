@@ -57,10 +57,6 @@ export interface LLMEvent {
   error?: string;
 }
 
-export interface Plan {
-  items: TodoItem[];
-}
-
 export interface TodoItem {
   id: string;
   description: string;
@@ -89,11 +85,6 @@ export interface LLMProvider {
     tools?: Tool[];
     stream: true;
   }): AsyncGenerator<LLMEvent>;
-
-  /**
-   * 生成计划
-   */
-  generatePlan(prompt: string): Promise<Plan>;
 
   /**
    * 获取提供商名称

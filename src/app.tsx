@@ -5,7 +5,10 @@ import { InputBox } from './ui/components/InputBox.js';
 import type { PwCodeConfig } from './config/defaults.js';
 import type { MCPManager } from './mcp/manager.js';
 import type { MemoryManager } from './memory/manager.js';
-import { createLLMProvider, type LLMProvider, type Message, type Tool } from './agent/llm-provider.js';
+import { createLLMProvider, type LLMProvider, type Tool } from './agent/llm-provider.js';
+import { AgentLoop } from './agent/loop.js';
+import type { AgentCallbacks, AgentCompletionSummary } from './agent/loop.js';
+import { buildSystemPrompt } from './agent/prompt-builder.js';
 import { getConfigLoader } from './config/loader.js';
 
 interface AppProps {
@@ -19,20 +22,6 @@ interface ChatMessage {
   content: string;
 }
 
-const SYSTEM_PROMPT = `你是浏览器自动化专家，用 Playwright MCP 工具控制浏览器。用中文回复。
-
-工具：
-- playwright_navigate(url) - 打开网页
-- playwright_fill(selector, value) - 填写输入框（需元素可见）
-- playwright_click(selector) - 点击元素（需元素可见）
-- playwright_evaluate(expression) - 执行 JS（不要用 return）
-- playwright_screenshot - 截图
-- playwright_get_visible_text - 获取文本
-- playwright_resize(width, height) - 调整窗口
-
-如果 playwright_fill/playwright_click 超时，说明元素隐藏，用 playwright_evaluate 操作。
-简单问候直接回复，不用工具。`;
-
 export function App({ config, mcpManager, memoryManager }: AppProps) {
   const { exit } = useApp();
   const [msgList, setMsgList] = useState<ChatMessage[]>([]);
@@ -40,7 +29,6 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
   const [action, setAction] = useState('');
   const [scroll, setScroll] = useState(0);
   const [steps, setSteps] = useState(0);
-  const [iter, setIter] = useState(0);
 
   // 模型菜单状态
   const [modelMenu, setModelMenu] = useState<{
@@ -53,6 +41,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
   const llmRef = useRef<LLMProvider | null>(null);
   const toolsRef = useRef<Tool[]>([]);
   const abortRef = useRef(false);
+  const agentRef = useRef<AgentLoop | null>(null);
 
   useEffect(() => { initLLM(); loadTools(); }, []);
 
@@ -90,7 +79,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     setScroll(0);
   }, []);
 
-  // ReAct 循环
+  // ReAct 循环（通过 AgentLoop 驱动，支持 todo_write + 记忆 + 续行）
   const handleInput = useCallback(async (input: string) => {
     if (!llmRef.current) {
       addMsg({ role: 'system', content: '未配置模型，运行 /model 添加' });
@@ -99,83 +88,68 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
 
     const startTime = Date.now();
     setStreaming(true);
-    setSteps(0); setIter(0);
+    setSteps(0);
     abortRef.current = false;
     addMsg({ role: 'user', content: input });
 
-    const history: Message[] = [
-      { role: 'system', content: SYSTEM_PROMPT },
-      ...historyRef.current.map(m => ({ role: m.role, content: m.content })),
-    ];
+    let currentSteps = 0;
+    let textBuffer = '';
 
-    let iterations = 0;
-    let toolCount = 0;
-    let taskComplete = false;
-
-    while (!taskComplete && !abortRef.current && iterations < 10) {
-      iterations++;
-      setIter(iterations);
-      setAction('思考中...');
-
-      try {
-        let response = '';
-        let toolCalls: Array<{ name: string; args: any }> = [];
-
-        const stream = llmRef.current.createMessage({
-          model: config.model.default,
-          messages: history,
-          tools: toolsRef.current.length > 0 ? toolsRef.current : undefined,
-          stream: true,
+    const callbacks: AgentCallbacks = {
+      onText: (text: string) => {
+        textBuffer += text;
+      },
+      onToolCall: (name: string, toolInput: Record<string, any>) => {
+        // 刷新文本缓冲
+        if (textBuffer.trim()) {
+          addMsg({ role: 'assistant', content: textBuffer.trim() });
+          textBuffer = '';
+        }
+        currentSteps++;
+        setSteps(currentSteps);
+        setAction(`${name}...`);
+      },
+      onToolResult: (name: string, result: string, isError: boolean) => {
+        const prefix = isError ? '  [错误]' : '';
+        addMsg({ role: 'system', content: `* ${name} ->${prefix} ${result}` });
+        setAction('思考中...');
+      },
+      onPlanUpdate: (items) => {
+        const planLines = items.map(t => {
+          const mark = t.status === 'completed' ? '[x]' : t.status === 'in_progress' ? '[>]' : '[ ]';
+          return `  ${mark} ${t.description}`;
         });
-
-        for await (const event of stream) {
-          if (abortRef.current) break;
-          if (event.type === 'text') response += event.content || '';
-          else if (event.type === 'tool_use') toolCalls.push({ name: event.tool?.name || '', args: event.tool?.input || {} });
+        addMsg({ role: 'system', content: '[计划]\n' + planLines.join('\n') });
+      },
+      onError: (error: string) => {
+        addMsg({ role: 'system', content: `[错误] ${error}` });
+      },
+      onComplete: (summary: AgentCompletionSummary) => {
+        // 刷新剩余文本
+        if (textBuffer.trim()) {
+          addMsg({ role: 'assistant', content: textBuffer.trim() });
+          textBuffer = '';
         }
-
-        if (response.trim()) {
-          addMsg({ role: 'assistant', content: response });
-          history.push({ role: 'assistant', content: response });
-        }
-
-        if (toolCalls.length > 0) {
-          for (const tc of toolCalls) {
-            if (abortRef.current) break;
-            toolCount++;
-            setSteps(toolCount);
-            setAction(`${tc.name}...`);
-
-            try {
-              const result = await mcpManager.callTool(tc.name, tc.args);
-              let resultText = '';
-              if (result?.content && Array.isArray(result.content)) {
-                resultText = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
-              } else {
-                resultText = JSON.stringify(result);
-              }
-              const brief = resultText.length > 80 ? resultText.slice(0, 80) + '...' : resultText;
-              addMsg({ role: 'system', content: `* ${tc.name} -> ${brief}` });
-              history.push({ role: 'assistant', content: `调用 ${tc.name}` });
-              history.push({ role: 'user', content: `[工具结果] ${resultText}` });
-            } catch (e: any) {
-              addMsg({ role: 'system', content: `* ${tc.name} -> 错误: ${e.message}` });
-              history.push({ role: 'user', content: `[工具错误] ${e.message}` });
-            }
-          }
+        const duration = (summary.totalDuration / 1000).toFixed(1);
+        setAction('');
+        setStreaming(false);
+        if (summary.aborted) {
+          addMsg({ role: 'system', content: `中断 (${duration}s)` });
         } else {
-          taskComplete = true;
+          addMsg({ role: 'system', content: `完成 (${duration}s, ${summary.totalToolCalls} 工具调用)` });
         }
-      } catch (e: any) {
-        addMsg({ role: 'system', content: `错误: ${e.message}` });
-        taskComplete = true;
-      }
-    }
+      },
+    };
 
-    const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
-    setAction(''); setStreaming(false);
-    addMsg({ role: 'system', content: abortRef.current ? `中断 (${totalTime}s)` : `完成 (${totalTime}s, ${iterations}轮, ${toolCount}工具)` });
-  }, [config, addMsg, mcpManager]);
+    const agent = new AgentLoop(llmRef.current, mcpManager, memoryManager, {
+      maxIterations: 30,
+      model: config.model.default,
+      providerName: config.model.provider,
+    });
+    agentRef.current = agent;
+
+    await agent.execute(input, callbacks);
+  }, [config, addMsg, mcpManager, memoryManager]);
 
   // 斜杠命令
   const handleSlash = useCallback(async (cmd: string) => {
@@ -260,9 +234,9 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
   // 全局快捷键
   useInput((input, key) => {
     if (key.ctrl && input === 'c') {
-      if (streaming) { abortRef.current = true; } else { exit(); }
+      if (streaming) { abortRef.current = true; agentRef.current?.stop(); } else { exit(); }
     }
-    if (key.escape && streaming) { abortRef.current = true; }
+    if (key.escape && streaming) { abortRef.current = true; agentRef.current?.stop(); }
   });
 
   // 滚动
@@ -331,7 +305,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       {(action || streaming) && !modelMenu.visible && (
         <Box paddingX={1}>
           <Text color={theme.colors.secondary}>{action || '思考中...'}</Text>
-          {iter > 0 && <Text color={theme.colors.muted}> | {iter}轮/{steps}工具</Text>}
+          {steps > 0 && <Text color={theme.colors.muted}> | {steps} 工具调用</Text>}
         </Box>
       )}
 
