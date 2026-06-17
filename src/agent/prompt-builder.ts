@@ -1,0 +1,194 @@
+/**
+ * 动态 System Prompt 构建器
+ *
+ * 职责:
+ * 1. 定义浏览器自动化专家角色和严格的工作流
+ * 2. 注入记忆上下文
+ * 3. 提供任务型 vs 闲聊型的记忆注入判断
+ *
+ * 注意: 工具列表已通过 API 的 tools 参数传递（带完整 JSON Schema），
+ * 不再在 system prompt 中重复列出，节省 token。
+ */
+
+import type { Tool } from './llm-provider.js';
+import type { MemoryManager } from '../memory/manager.js';
+
+/**
+ * 构建 System Prompt
+ */
+export function buildSystemPrompt(
+  _tools?: Tool[],
+  memoryManager?: MemoryManager,
+): string {
+  const parts: string[] = [];
+
+  // 1. 角色定义 + 浏览器工作流
+  parts.push(ROLE_AND_WORKFLOW);
+
+  // 2. 行为准则
+  parts.push(BEHAVIOR_RULES);
+
+  // 3. 注入记忆上下文
+  if (memoryManager) {
+    const context = memoryManager.getContext();
+    if (context) {
+      parts.push(context);
+    }
+  }
+
+  return parts.join('\n\n');
+}
+
+// --- 内部常量 ---
+
+const ROLE_AND_WORKFLOW = `你是一个浏览器自动化专家。你通过 Playwright MCP 工具控制浏览器完成任务。
+
+## 核心工作流程（必须严格遵守）
+
+1. 导航到目标页面（使用 navigate 工具）
+2. **立即获取页面快照**（使用 snapshot 工具）— 【每次导航后必须执行，不可跳过】
+3. 从快照结果中找到目标元素的 ref ID
+4. 使用 ref ID 操作元素（使用 fill / click / type 等工具）
+5. **再次获取快照**验证操作结果
+6. 重复步骤 3-5 直到任务完成
+
+## 关键规则
+
+- **导航后必须先 snapshot**：永远不要在没看到页面结构的情况下操作元素
+- **用 ref ID 定位元素**：从 snapshot 返回的可访问性树中获取 ref，不要猜测 CSS 选择器
+- **禁止使用 evaluate 执行 JS 来操作 DOM**：用 fill/click/type 等标准工具
+- 每次交互后建议 snapshot 验证结果
+- 如果操作失败，先 snapshot 查看当前页面状态，再决定下一步
+- 如果遇到验证码或反爬，换用其他搜索引擎（如必应 cn.bing.com）
+- 从 snapshot 提取信息回复用户，不要用截图 OCR
+- 简单问候直接回复，不需要调用工具
+- 用中文回复`;
+
+const BEHAVIOR_RULES = `行为准则：
+- 如果 <experience> 中有成功经验，优先按照其步骤回放，不要自己摸索
+- 每次只关注当前步骤，根据上一步的工具结果决定下一步
+- 工具调用失败时，先 snapshot 查看页面现状，分析错误后尝试替代方法
+- 不要编造工具名称或参数，只使用可用的工具
+- 任务完成后给出简洁的结果总结`;
+
+/**
+ * 判断用户输入是否为"任务型"（需要检索记忆）
+ *
+ * 闲聊型: "你好"、"谢谢"、"你是谁"、"今天天气怎么样"
+ * 任务型: "打开百度"、"登录管理后台"、"搜索 Playwright 并 Star"
+ */
+export function isTaskInput(input: string): boolean {
+  const trimmed = input.trim();
+
+  // 太短的输入通常是闲聊
+  if (trimmed.length <= 4) return false;
+
+  // 包含操作意图关键词
+  const taskKeywords = [
+    // 浏览器操作
+    '打开', '访问', '进入', '导航', '跳转',
+    '点击', '填写', '输入', '搜索', '查找',
+    '登录', '注册', '提交', '下载', '上传',
+    '截图', '导出', '导入', '保存', '删除',
+    // 自动化相关
+    '自动', '批量', '所有', '每个', '依次',
+    '帮我', '请', '执行', '操作', '完成',
+    // URL 模式
+    'http://', 'https://', 'www.',
+  ];
+
+  for (const kw of taskKeywords) {
+    if (trimmed.includes(kw)) return true;
+  }
+
+  // 较长的输入（>20字符）更可能是任务描述
+  if (trimmed.length > 20) return true;
+
+  return false;
+}
+
+/**
+ * 构建记忆注入文本（仅在任务型输入时使用）
+ * 成功经验生成可回放的步骤指南，失败经验记录教训
+ */
+export function buildMemoryContext(
+  episodicResults: Array<{
+    summary: string;
+    result: string;
+    duration: number;
+    keywords: string[];
+    tool_details?: Array<{ name: string; args: string; result: string; ok: boolean }>;
+    failed_steps?: Array<{ name: string; args: string; result: string; ok: boolean }>;
+    error_info?: string;
+  }>,
+  skillMatches: Array<{ name: string; domain: string; success_rate: number; steps: string[] }>,
+): string {
+  if (episodicResults.length === 0 && skillMatches.length === 0) {
+    return '';
+  }
+
+  const lines: string[] = ['<experience>'];
+
+  for (const ep of episodicResults) {
+    if (ep.result === 'success' && ep.tool_details && ep.tool_details.length > 0) {
+      lines.push(`[成功经验] ${ep.summary}`);
+
+      // 显示失败步骤作为教训
+      if (ep.failed_steps && ep.failed_steps.length > 0) {
+        lines.push(`教训（以下方法失败，不要重复）:`);
+        for (const f of ep.failed_steps) {
+          lines.push(`  ✗ ${f.name}(${f.args}): ${f.result.slice(0, 50)}`);
+        }
+      }
+
+      // 只显示成功的步骤
+      const successSteps = ep.tool_details.filter(s => s.ok);
+      lines.push(`成功路径（建议按此回放）:`);
+      for (let i = 0; i < successSteps.length; i++) {
+        const s = successSteps[i];
+        lines.push(`  ${i + 1}. ${s.name}(${s.args})`);
+      }
+    } else if (ep.result === 'success') {
+      lines.push(`[成功经验] ${ep.summary} -> ${ep.duration}s`);
+    } else {
+      const errMsg = ep.error_info ? ` (${ep.error_info.slice(0, 40)})` : '';
+      lines.push(`[失败教训] ${ep.summary}${errMsg} -> 避免重复`);
+      if (ep.failed_steps && ep.failed_steps.length > 0) {
+        for (const f of ep.failed_steps) {
+          lines.push(`  ✗ ${f.name}(${f.args}): ${f.result.slice(0, 50)}`);
+        }
+      }
+    }
+  }
+
+  for (const skill of skillMatches) {
+    lines.push(`[技能] ${skill.name}: 成功率 ${skill.success_rate}%`);
+    if (skill.steps.length > 0) {
+      for (let i = 0; i < skill.steps.length; i++) {
+        lines.push(`  ${i + 1}. ${skill.steps[i]}`);
+      }
+    }
+  }
+
+  lines.push('</experience>');
+  return lines.join('\n');
+}
+
+/**
+ * 构建工具列表文本（保留供 /help 等命令使用）
+ */
+export function buildToolList(tools: Tool[]): string {
+  const lines = ['可用工具：'];
+  for (const tool of tools) {
+    const params = tool.input_schema?.properties
+      ? Object.entries(tool.input_schema.properties)
+          .map(([k, v]: [string, any]) => `${k}: ${v.description || v.type || 'any'}`)
+          .join(', ')
+      : '';
+    const required = tool.input_schema?.required?.length
+      ? ` (必填: ${tool.input_schema.required.join(', ')})`
+      : '';
+    lines.push(`- ${tool.name}(${params})${required}: ${tool.description || ''}`);
+  }
+  return lines.join('\n');
+}
