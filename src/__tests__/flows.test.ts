@@ -103,22 +103,27 @@ describe('Flow Manager', () => {
       const code = generatePlaywrightScript(sampleFlow, 'ts');
 
       expect(code).toContain("import { chromium } from 'playwright'");
-      expect(code).toContain('page.goto');
+      expect(code).toContain('await page.goto');
       expect(code).toContain('https://example.com/login');
       expect(code).toContain('Username field');
       expect(code).toContain('admin');
       expect(code).toContain('getByText("Submit button").click()');
-      expect(code).toContain('page.content()');
+      // snapshot steps should be skipped, no page.content()
+      expect(code).not.toContain('page.content()');
     });
 
-    it('should generate Python script with get_by_text locators', () => {
+    it('should generate Python script with await and get_by_text locators', () => {
       const code = generatePlaywrightScript(sampleFlow, 'py');
 
       expect(code).toContain('from playwright.async_api import async_playwright');
       expect(code).toContain('async def main()');
-      expect(code).toContain('page.goto');
+      expect(code).toContain('await page.goto');
       expect(code).toContain('https://example.com/login');
       expect(code).toContain('get_by_text("Submit button").click()');
+      // Python should have await on all async calls
+      expect(code).toContain('await page.get_by_text');
+      // snapshot steps should be skipped
+      expect(code).not.toContain('page.content()');
     });
 
     it('should handle type tool', () => {
@@ -141,7 +146,48 @@ describe('Flow Manager', () => {
       };
 
       const code = generatePlaywrightScript(flow, 'ts');
-      expect(code).toContain('getByText("#old-btn")');
+      expect(code).toContain('locator("#old-btn")');
+    });
+
+    it('should parse MCP :text() selectors into getByText', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [{ tool: 'playwright_click', args: { selector: ':text("海外仓业务")' } }],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      expect(tsCode).toContain('getByText("海外仓业务")');
+      expect(tsCode).not.toContain(':text');
+
+      const pyCode = generatePlaywrightScript(flow, 'py');
+      expect(pyCode).toContain('get_by_text("海外仓业务")');
+      expect(pyCode).not.toContain(':text');
+    });
+
+    it('should parse MCP tag:has-text() selectors into getByRole', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [{ tool: 'playwright_click', args: { selector: 'button:has-text("搜索")' } }],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      expect(tsCode).toContain('getByRole("button", { name: "搜索" })');
+
+      const pyCode = generatePlaywrightScript(flow, 'py');
+      expect(pyCode).toContain('get_by_role("button", name="搜索")');
+    });
+
+    it('should use locator() for CSS attribute selectors', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [{ tool: 'playwright_fill', args: { selector: 'input[placeholder="请输入用户名"]', value: 'zhh' } }],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      expect(tsCode).toContain('locator("input[placeholder=\\"请输入用户名\\"]").fill("zhh")');
+
+      const pyCode = generatePlaywrightScript(flow, 'py');
+      expect(pyCode).toContain('locator("input[placeholder=\\"请输入用户名\\"]").fill("zhh")');
     });
 
     it('should handle unknown tools as comments', () => {

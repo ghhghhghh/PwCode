@@ -12,6 +12,9 @@
  * - 串行执行：每收到一个 tool_use 立即执行，结果回写后重新调用 LLM
  */
 
+import { writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
 import type {
   LLMProvider,
   Message,
@@ -22,6 +25,7 @@ import type {
 } from './llm-provider.js';
 import type { MCPManager } from '../mcp/manager.js';
 import type { MemoryManager, TaskExecutionRecord } from '../memory/manager.js';
+import { parseSnapshotRefs, type FlowElementInfo } from '../flows/manager.js';
 import { buildSystemPrompt, isTaskInput, buildMemoryContext } from './prompt-builder.js';
 
 export interface AgentConfig {
@@ -58,6 +62,7 @@ export interface TaskStepDetail {
   args: string;    // 关键参数摘要
   result: string;  // 结果摘要（60字）
   ok: boolean;
+  element?: FlowElementInfo; // 稳定的元素定位器信息（用于记忆回放）
 }
 
 /** 工具结果截断阈值 */
@@ -92,6 +97,9 @@ export class AgentLoop {
   private taskHasError: boolean = false;
   private taskErrorSummary: string = '';
   private taskDomain: string = '';
+
+  // ─── Snapshot 元素缓存（用于记忆中的稳定定位器） ──────
+  private snapshotRefMap: Map<string, FlowElementInfo> = new Map();
 
   constructor(
     provider: LLMProvider,
@@ -381,6 +389,14 @@ export class AgentLoop {
 
         const { resultText, isError } = await this.executeToolCall(tc.name, tc.input);
 
+        // 解析 snapshot 结果，缓存 ref → 元素信息（用于记忆中的稳定定位器）
+        if (!isError && (tc.name.includes('snapshot') || tc.name.includes('visible_text'))) {
+          const refs = parseSnapshotRefs(resultText);
+          if (refs.size > 0) {
+            this.snapshotRefMap = refs;
+          }
+        }
+
         // todo_write 后通知 UI 更新计划显示
         if (tc.name === 'todo_write') {
           const todoItems: TodoItem[] = this.todos.map((t, i) => ({
@@ -391,18 +407,34 @@ export class AgentLoop {
           callbacks.onPlanUpdate?.(todoItems);
         }
 
-        // 回填详细步骤的结果
+        // 回填详细步骤的结果 + 元素定位器信息
         const lastDetail = this.taskToolDetails[this.taskToolDetails.length - 1];
         lastDetail.result = resultText.slice(0, 60);
         lastDetail.ok = !isError;
+
+        // 为交互工具附加元素信息（从 snapshot 缓存中查找）
+        if (tc.name.match(/click|fill|type/) && tc.input.ref) {
+          const elem = this.snapshotRefMap.get(String(tc.input.ref));
+          if (elem) {
+            lastDetail.element = elem;
+            // 用稳定定位器替换动态 ref，使记忆回放更可靠
+            const stableLocator = elem.placeholder || (elem.role && elem.name ? `${elem.role} "${elem.name}"` : '') || elem.ariaLabel || '';
+            if (stableLocator) {
+              const valuePart = tc.input.value ? ` value="${String(tc.input.value).slice(0, 30)}"` : '';
+              const textPart = tc.input.text ? ` "${String(tc.input.text).slice(0, 30)}"` : '';
+              lastDetail.args = stableLocator + valuePart + textPart;
+            }
+          }
+        }
 
         // 记录失败步骤，用于经验教训
         if (isError) {
           this.taskFailedSteps.push({
             name: tc.name,
-            args: summarizeArgs(tc.input),
+            args: lastDetail.args,
             result: resultText.slice(0, 80),
             ok: false,
+            element: lastDetail.element,
           });
         }
 
@@ -494,6 +526,11 @@ export class AgentLoop {
       return this.handleTodoWrite(input);
     }
 
+    // 拦截内置 write_file 工具（直接写本地文件）
+    if (name === 'write_file') {
+      return this.handleWriteFile(input);
+    }
+
     try {
       const result = await this.mcpManager.callTool(name, input);
 
@@ -550,6 +587,40 @@ export class AgentLoop {
 
     const resultText = `任务清单已更新 (${completed.length}/${todos.length} 完成):\n${lines.join('\n')}${nudge}`;
     return { resultText, isError: false };
+  }
+
+  /**
+   * 处理 write_file 工具调用（直接写本地文件）
+   * 文件保存到用户的下载目录，文件名和扩展名完全可控
+   */
+  private handleWriteFile(
+    input: Record<string, any>,
+  ): { resultText: string; isError: boolean } {
+    const filename = input.filename as string;
+    const content = input.content as string;
+
+    if (!filename || !content) {
+      return { resultText: '错误: filename 和 content 都不能为空', isError: true };
+    }
+
+    try {
+      // 保存到用户下载目录
+      const downloadsDir = join(homedir(), 'Downloads');
+      mkdirSync(downloadsDir, { recursive: true });
+      const filePath = join(downloadsDir, filename);
+
+      writeFileSync(filePath, content, 'utf-8');
+
+      return {
+        resultText: `文件已保存到: ${filePath} (${content.length} 字符)`,
+        isError: false,
+      };
+    } catch (error: any) {
+      return {
+        resultText: `文件写入失败: ${error.message}`,
+        isError: true,
+      };
+    }
   }
 
   /**
@@ -654,6 +725,26 @@ export class AgentLoop {
             },
           },
           required: ['todos'],
+        },
+      });
+
+      // 追加内置 write_file 工具（直接写文件到本地，比浏览器下载更可靠）
+      mcpTools.push({
+        name: 'write_file',
+        description: '将数据内容写入本地文件。用于保存 CSV、JSON、TXT、HTML 等数据文件到用户下载目录。比 evaluate + Blob 下载更可靠，文件名和扩展名完全可控。优先使用此工具保存文件。',
+        input_schema: {
+          type: 'object' as const,
+          properties: {
+            filename: {
+              type: 'string',
+              description: '文件名（含扩展名），如 "数据.csv"、"report.json"、"notes.txt"',
+            },
+            content: {
+              type: 'string',
+              description: '文件内容',
+            },
+          },
+          required: ['filename', 'content'],
         },
       });
 

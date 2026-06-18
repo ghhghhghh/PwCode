@@ -58,8 +58,8 @@ const ROLE_AND_WORKFLOW = `你是一个浏览器自动化专家。你通过 Play
 - **用 ref ID 定位元素**：从 snapshot 返回的可访问性树中获取 ref，不要猜测 CSS 选择器
 - **evaluate 使用规则**：
   - 禁止用 evaluate 操作 DOM（如修改页面元素），用 fill/click/type 等标准工具
+  - 禁止用 evaluate 下载文件（用 write_file 工具代替）
   - 允许用 evaluate **提取页面数据**（如读取表格、抓取文本、获取 JSON）
-  - 允许用 evaluate **创建文件下载**（通过 Blob + 动态 a 标签触发下载）
 - 每次交互后建议 snapshot 验证结果
 - 如果操作失败，先 snapshot 查看当前页面状态，再决定下一步
 - 如果遇到验证码或反爬，换用其他搜索引擎（如必应 cn.bing.com）
@@ -69,25 +69,19 @@ const ROLE_AND_WORKFLOW = `你是一个浏览器自动化专家。你通过 Play
 
 ## 数据保存与文件创建
 
-当用户要求保存数据为文件（CSV、JSON、TXT 等）时，**必须用 evaluate 创建文件**，不要在页面上找下载按钮：
+当用户要求保存数据为文件（CSV、JSON、TXT、HTML 等）时，**必须使用 write_file 工具**，不要用 evaluate + Blob 下载：
 
-方法：用 evaluate 执行以下模式，将数据写入下载文件：
-\`\`\`javascript
-const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
-const url = URL.createObjectURL(blob);
-const a = document.createElement('a');
-a.href = url;
-a.download = 'filename.csv';
-document.body.appendChild(a);
-a.click();
-document.body.removeChild(a);
-URL.revokeObjectURL(url);
-\`\`\`
+方法：
+1. 用 evaluate 从页面提取需要的数据（表格、文本等）
+2. 用 write_file 将数据写入本地文件，指定正确的文件名和扩展名
 
-文件会保存到用户的浏览器下载目录。`;
+示例：先用 evaluate 提取数据，然后调用 write_file(filename="数据.csv", content="序号,标题,摘要\\n1,新闻标题,...")。
+文件会自动保存到用户的下载目录，文件名和格式完全可控。`;
 
 const BEHAVIOR_RULES = `行为准则：
 - 如果 <experience> 中有成功经验，优先按照其步骤回放，不要自己摸索
+- 经验中的稳定定位器（如 placeholder="..."、role "name"、testId="..."）可直接用于操作元素，无需先 snapshot 获取动态 ref。例如看到 fill(placeholder="请输入用户名") 可直接 navigate 后 fill，跳过 snapshot 步骤
+- 只有在稳定定位器失效（页面改版、元素不存在）时，才回退到 snapshot + ref 方式
 - 多步骤任务（如登录、搜索、表单填写）必须先用 todo_write 拆解为具体步骤
 - 每次开始一个步骤前，用 todo_write 将其标记为 in_progress
 - 每完成一个步骤，用 todo_write 将其标记为 completed
@@ -136,6 +130,36 @@ export function isTaskInput(input: string): boolean {
 }
 
 /**
+ * 用稳定的定位器信息格式化步骤（替代动态 ref）
+ * 优先级: testId > role+name > placeholder > ariaLabel > text > 原始 args
+ */
+function formatStepWithLocator(step: {
+  name: string;
+  args: string;
+  element?: { placeholder?: string; role?: string; name?: string; ariaLabel?: string; testId?: string; text?: string };
+}): string {
+  const { name, args, element } = step;
+  if (!element) return `${name}(${args})`;
+
+  let locator = '';
+  if (element.testId) {
+    locator = `testId="${element.testId}"`;
+  } else if (element.role && element.name) {
+    locator = `${element.role} "${element.name}"`;
+  } else if (element.placeholder) {
+    locator = `placeholder="${element.placeholder}"`;
+  } else if (element.ariaLabel) {
+    locator = `ariaLabel="${element.ariaLabel}"`;
+  } else if (element.text) {
+    locator = `text="${element.text}"`;
+  }
+
+  if (!locator) return `${name}(${args})`;
+
+  return `${name}(${locator})`;
+}
+
+/**
  * 构建记忆注入文本（仅在任务型输入时使用）
  * 成功经验生成可回放的步骤指南，失败经验记录教训
  */
@@ -145,8 +169,8 @@ export function buildMemoryContext(
     result: string;
     duration: number;
     keywords: string[];
-    tool_details?: Array<{ name: string; args: string; result: string; ok: boolean }>;
-    failed_steps?: Array<{ name: string; args: string; result: string; ok: boolean }>;
+    tool_details?: Array<{ name: string; args: string; result: string; ok: boolean; element?: { placeholder?: string; role?: string; name?: string; ariaLabel?: string; testId?: string } }>;
+    failed_steps?: Array<{ name: string; args: string; result: string; ok: boolean; element?: { placeholder?: string; role?: string; name?: string; ariaLabel?: string; testId?: string } }>;
     error_info?: string;
   }>,
   skillMatches: Array<{ name: string; domain: string; success_rate: number; steps: string[] }>,
@@ -165,7 +189,7 @@ export function buildMemoryContext(
       if (ep.failed_steps && ep.failed_steps.length > 0) {
         lines.push(`教训（以下方法失败，不要重复）:`);
         for (const f of ep.failed_steps) {
-          lines.push(`  ✗ ${f.name}(${f.args}): ${f.result.slice(0, 50)}`);
+          lines.push(`  ✗ ${formatStepWithLocator(f)}: ${f.result.slice(0, 50)}`);
         }
       }
 
@@ -174,7 +198,7 @@ export function buildMemoryContext(
       lines.push(`成功路径（建议按此回放）:`);
       for (let i = 0; i < successSteps.length; i++) {
         const s = successSteps[i];
-        lines.push(`  ${i + 1}. ${s.name}(${s.args})`);
+        lines.push(`  ${i + 1}. ${formatStepWithLocator(s)}`);
       }
     } else if (ep.result === 'success') {
       lines.push(`[成功经验] ${ep.summary} -> ${ep.duration}s`);
@@ -183,7 +207,7 @@ export function buildMemoryContext(
       lines.push(`[失败教训] ${ep.summary}${errMsg} -> 避免重复`);
       if (ep.failed_steps && ep.failed_steps.length > 0) {
         for (const f of ep.failed_steps) {
-          lines.push(`  ✗ ${f.name}(${f.args}): ${f.result.slice(0, 50)}`);
+          lines.push(`  ✗ ${formatStepWithLocator(f)}: ${f.result.slice(0, 50)}`);
         }
       }
     }

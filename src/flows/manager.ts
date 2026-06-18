@@ -151,12 +151,44 @@ export function parseSnapshotRefs(snapshotText: string): Map<string, FlowElement
   return map;
 }
 
+/**
+ * 从原始选择器字符串中提取信息，区分 CSS 选择器、MCP 文本选择器、纯文本
+ *
+ * 返回:
+ *   - type: 'css' (CSS 选择器) | 'text' (纯文本/可提取文本) | 'role_text' (role+text 组合)
+ *   - value: 提取出的值
+ *   - role: 仅 role_text 时的角色名
+ */
+function parseRawSelector(raw: string): { type: 'css' | 'text' | 'role_text'; value: string; role?: string } {
+  if (!raw) return { type: 'text', value: '' };
+
+  // MCP :text("xxx") 格式
+  const textMatch = raw.match(/^:text\("(.+?)"\)$/);
+  if (textMatch) return { type: 'text', value: textMatch[1] };
+
+  // MCP tag:has-text("xxx") 格式，如 button:has-text("搜索")
+  const roleTextMatch = raw.match(/^(\w+):has-text\("(.+?)"\)$/);
+  if (roleTextMatch) return { type: 'role_text', value: roleTextMatch[2], role: roleTextMatch[1] };
+
+  // CSS 选择器特征: 包含 [, ., #, >, ~, +, :, *, |, ^, $
+  if (/[[\].#>~+*|^$:=]/.test(raw)) return { type: 'css', value: raw };
+
+  // 默认为纯文本
+  return { type: 'text', value: raw };
+}
+
 /** 根据 FlowElementInfo 生成 TypeScript Playwright 定位器 */
 function tsLocator(step: FlowStep): string {
   const e = step.element;
   const fallback = step.args.ref || step.args.selector || '';
 
-  if (!e) return `page.getByText(${JSON.stringify(fallback)})`;
+  if (!e || (!e.testId && !e.role && !e.name && !e.placeholder && !e.ariaLabel && !e.text)) {
+    // 无稳定元素信息，根据原始选择器类型生成
+    const parsed = parseRawSelector(fallback);
+    if (parsed.type === 'css') return `page.locator(${JSON.stringify(parsed.value)})`;
+    if (parsed.type === 'role_text') return `page.getByRole(${JSON.stringify(parsed.role)}, { name: ${JSON.stringify(parsed.value)} })`;
+    return `page.getByText(${JSON.stringify(parsed.value)})`;
+  }
 
   if (e.testId) return `page.getByTestId(${JSON.stringify(e.testId)})`;
   if (e.role && e.name) return `page.getByRole(${JSON.stringify(e.role)}, { name: ${JSON.stringify(e.name)} })`;
@@ -164,7 +196,7 @@ function tsLocator(step: FlowStep): string {
   if (e.ariaLabel) return `page.getByLabel(${JSON.stringify(e.ariaLabel)})`;
   if (e.name) return `page.getByText(${JSON.stringify(e.name)})`;
   if (e.text) return `page.getByText(${JSON.stringify(e.text)})`;
-  return `page.getByText(${JSON.stringify(fallback)})`;
+  return `page.locator(${JSON.stringify(fallback)})`;
 }
 
 /** 根据 FlowElementInfo 生成 Python Playwright 定位器 */
@@ -172,7 +204,13 @@ function pyLocator(step: FlowStep): string {
   const e = step.element;
   const fallback = step.args.ref || step.args.selector || '';
 
-  if (!e) return `page.get_by_text(${JSON.stringify(fallback)})`;
+  if (!e || (!e.testId && !e.role && !e.name && !e.placeholder && !e.ariaLabel && !e.text)) {
+    // 无稳定元素信息，根据原始选择器类型生成
+    const parsed = parseRawSelector(fallback);
+    if (parsed.type === 'css') return `page.locator(${JSON.stringify(parsed.value)})`;
+    if (parsed.type === 'role_text') return `page.get_by_role(${JSON.stringify(parsed.role)}, name=${JSON.stringify(parsed.value)})`;
+    return `page.get_by_text(${JSON.stringify(parsed.value)})`;
+  }
 
   if (e.testId) return `page.get_by_test_id(${JSON.stringify(e.testId)})`;
   if (e.role && e.name) return `page.get_by_role(${JSON.stringify(e.role)}, name=${JSON.stringify(e.name)})`;
@@ -180,69 +218,79 @@ function pyLocator(step: FlowStep): string {
   if (e.ariaLabel) return `page.get_by_label(${JSON.stringify(e.ariaLabel)})`;
   if (e.name) return `page.get_by_text(${JSON.stringify(e.name)})`;
   if (e.text) return `page.get_by_text(${JSON.stringify(e.text)})`;
-  return `page.get_by_text(${JSON.stringify(fallback)})`;
-}
-
-/**
- * 从 todo_write 调用中提取步骤标签映射
- * 返回 stepIndex → 步骤描述 的映射
- */
-function extractStepLabels(flow: Flow): Map<number, string> {
-  const stepLabels = new Map<number, string>();
-  const seen = new Set<string>();
-  let stepIndex = 0;
-
-  for (const s of flow.steps) {
-    if (s.tool === 'todo_write' && s.args.todos && Array.isArray(s.args.todos)) {
-      for (const todo of s.args.todos) {
-        if (todo.status === 'in_progress' && !seen.has(todo.description)) {
-          seen.add(todo.description);
-          stepLabels.set(stepIndex++, todo.description);
-        }
-      }
-    }
-  }
-
-  return stepLabels;
+  return `page.locator(${JSON.stringify(fallback)})`;
 }
 
 /**
  * 从 Flow 生成 Playwright 脚本
- * - todo_write 步骤转为有意义的步骤注释
+ * - todo_write 步骤转为有意义的步骤注释（队列式对齐到下一个操作）
  * - 优先使用 FlowStep.element 中的稳定属性
- * - 跳过无用的 evaluate 和内部工具调用
+ * - 跳过 snapshot/visible_text（只读操作）、空 evaluate、内部工具
+ * - Python 脚本所有异步调用添加 await
  */
 export function generatePlaywrightScript(flow: Flow, lang: string): string {
-  const stepLabels = extractStepLabels(flow);
+  const isPy = lang === 'py';
+  const cmt = isPy ? '#' : '//';
+  const sc = isPy ? '' : ';';
+  const lines: string[] = [];
 
-  if (lang === 'py') {
-    const lines: string[] = [];
-    const emitted = new Set<number>();
-    let si = 0;
+  // 内部工具集合：不出现在脚本中
+  const INTERNAL_TOOLS = new Set([
+    'todo_write', 'todo_read', 'visible_html', 'snapshot', 'visible_text',
+  ]);
 
-    for (const s of flow.steps) {
-      if (s.tool === 'todo_write') {
-        if (stepLabels.has(si) && !emitted.has(si)) {
-          lines.push(`        # Step ${si + 1}: ${stepLabels.get(si)}`);
-          emitted.add(si);
+  // 队列式步骤注释：todo_write 中的 in_progress 描述存入队列，
+  // 遇到下一个真实操作时弹出作为注释，确保注释与代码行对齐
+  const pendingDescs: string[] = [];
+  const seen = new Set<string>();
+
+  for (const s of flow.steps) {
+    // 提取 todo_write 中新的 in_progress 描述
+    if (s.tool === 'todo_write' && s.args.todos && Array.isArray(s.args.todos)) {
+      for (const todo of s.args.todos) {
+        if (todo.status === 'in_progress' && !seen.has(todo.description)) {
+          seen.add(todo.description);
+          pendingDescs.push(todo.description);
         }
-        si++;
-        continue;
       }
-
-      const a = s.args;
-      if (s.tool.includes('navigate')) lines.push(`        page.goto(${JSON.stringify(a.url || '')})`);
-      else if (s.tool.includes('click')) lines.push(`        ${pyLocator(s)}.click()`);
-      else if (s.tool.includes('fill')) lines.push(`        ${pyLocator(s)}.fill(${JSON.stringify(a.value || '')})`);
-      else if (s.tool.includes('type')) lines.push(`        ${pyLocator(s)}.type(${JSON.stringify(a.text || a.value || '')})`);
-      else if (s.tool.includes('snapshot') || s.tool.includes('visible_text')) lines.push(`        page.content()`);
-      else if (s.tool.includes('evaluate') && a.expression) lines.push(`        page.evaluate(${JSON.stringify(a.expression)})`);
-      else if (s.tool.includes('screenshot')) lines.push(`        page.screenshot(path="screenshot.png")`);
-
-      // silently skip: todo, empty evaluate, visible_html (duplicates snapshot), internal tools
-      else if (!s.tool.includes('todo') && !s.tool.includes('evaluate') && !s.tool.includes('visible_html') && !s.tool.includes('visible_text')) lines.push(`        # ${s.tool}(${JSON.stringify(a)})`);
+      continue;
     }
 
+    // 跳过内部工具
+    if (INTERNAL_TOOLS.has(s.tool)) continue;
+
+    const a = s.args;
+    let code: string | null = null;
+
+    if (s.tool.includes('navigate')) {
+      code = `await page.goto(${JSON.stringify(a.url || '')})${sc}`;
+    } else if (s.tool.includes('click')) {
+      code = `await ${isPy ? pyLocator(s) : tsLocator(s)}.click()${sc}`;
+    } else if (s.tool.includes('fill')) {
+      code = `await ${isPy ? pyLocator(s) : tsLocator(s)}.fill(${JSON.stringify(a.value || '')})${sc}`;
+    } else if (s.tool.includes('type')) {
+      code = `await ${isPy ? pyLocator(s) : tsLocator(s)}.type(${JSON.stringify(a.text || a.value || '')})${sc}`;
+    } else if (s.tool.includes('evaluate') && a.expression) {
+      code = `await page.evaluate(${JSON.stringify(a.expression)})${sc}`;
+    } else if (s.tool.includes('screenshot')) {
+      code = isPy
+        ? `await page.screenshot(path="screenshot.png")`
+        : `await page.screenshot({ path: 'screenshot.png' });`;
+    } else if (!s.tool.includes('evaluate')) {
+      // 未知工具输出为注释（空 evaluate 静默跳过）
+      code = `${cmt} ${s.tool}(${JSON.stringify(a)})`;
+    }
+
+    if (code !== null) {
+      // 弹出待输出的步骤描述作为注释
+      if (pendingDescs.length > 0) {
+        lines.push(`${cmt} Step ${lines.filter(l => l.startsWith(cmt + ' Step')).length + 1}: ${pendingDescs.shift()}`);
+      }
+      lines.push(code);
+    }
+  }
+
+  if (isPy) {
     return `# Auto-generated by PwCode - Flow: ${flow.name}
 import asyncio
 from playwright.async_api import async_playwright
@@ -251,7 +299,7 @@ async def main():
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=False)
         page = await browser.new_page()
-${lines.join('\n')}
+${lines.map(l => '        ' + l).join('\n')}
         await browser.close()
 
 asyncio.run(main())
@@ -259,38 +307,13 @@ asyncio.run(main())
   }
 
   // TypeScript (default)
-  const lines: string[] = [];
-  const emitted = new Set<number>();
-  let si = 0;
-
-  for (const s of flow.steps) {
-    if (s.tool === 'todo_write') {
-      if (stepLabels.has(si) && !emitted.has(si)) {
-        lines.push(`  // Step ${si + 1}: ${stepLabels.get(si)}`);
-        emitted.add(si);
-      }
-      si++;
-      continue;
-    }
-
-    const a = s.args;
-    if (s.tool.includes('navigate')) lines.push(`  await page.goto(${JSON.stringify(a.url || '')});`);
-    else if (s.tool.includes('click')) lines.push(`  await ${tsLocator(s)}.click();`);
-    else if (s.tool.includes('fill')) lines.push(`  await ${tsLocator(s)}.fill(${JSON.stringify(a.value || '')});`);
-    else if (s.tool.includes('type')) lines.push(`  await ${tsLocator(s)}.type(${JSON.stringify(a.text || a.value || '')});`);
-    else if (s.tool.includes('snapshot') || s.tool.includes('visible_text')) lines.push(`  await page.content();`);
-    else if (s.tool.includes('evaluate') && a.expression) lines.push(`  await page.evaluate(${JSON.stringify(a.expression)});`);
-    else if (s.tool.includes('screenshot')) lines.push(`  await page.screenshot({ path: 'screenshot.png' });`);
-    else if (!s.tool.includes('todo') && !s.tool.includes('evaluate') && !s.tool.includes('visible_html') && !s.tool.includes('visible_text')) lines.push(`  // ${s.tool}(${JSON.stringify(a)})`);
-  }
-
   return `// Auto-generated by PwCode - Flow: ${flow.name}
 import { chromium } from 'playwright';
 
 async function main() {
   const browser = await chromium.launch({ headless: false });
   const page = await browser.newPage();
-${lines.join('\n')}
+${lines.map(l => '  ' + l).join('\n')}
   await browser.close();
 }
 

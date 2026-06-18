@@ -35,6 +35,23 @@ export interface SkillMemory {
   last_used: string;
 }
 
+/** 步骤详细信息（含稳定元素定位器） */
+export interface StepDetail {
+  name: string;
+  args: string;
+  result: string;
+  ok: boolean;
+  element?: {
+    tag?: string;
+    role?: string;
+    name?: string;
+    testId?: string;
+    placeholder?: string;
+    text?: string;
+    ariaLabel?: string;
+  };
+}
+
 export interface EpisodicMemory {
   id: string;
   summary: string;
@@ -45,8 +62,8 @@ export interface EpisodicMemory {
   domain?: string;         // 涉及的域名
   error_info?: string;     // 失败时的错误摘要
   tool_sequence?: string[]; // 工具调用序列摘要
-  tool_details?: Array<{ name: string; args: string; result: string; ok: boolean }>;
-  failed_steps?: Array<{ name: string; args: string; result: string; ok: boolean }>;
+  tool_details?: StepDetail[];
+  failed_steps?: StepDetail[];
   timestamp: string;
 }
 
@@ -58,8 +75,8 @@ export interface TaskExecutionRecord {
   duration: number;        // 毫秒
   toolCallCount: number;
   toolSequence: string[];  // 按顺序调用的工具名列表
-  toolDetails?: Array<{ name: string; args: string; result: string; ok: boolean }>;
-  failedSteps?: Array<{ name: string; args: string; result: string; ok: boolean }>;
+  toolDetails?: StepDetail[];
+  failedSteps?: StepDetail[];
   errorSummary?: string;   // 如果有错误
   domain?: string;         // 如果涉及特定域名
 }

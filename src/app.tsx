@@ -3,6 +3,7 @@ import { Box, Text, useApp, useInput } from 'ink';
 import { theme } from './ui/theme.js';
 import { InputBox } from './ui/components/InputBox.js';
 import { ModelManager } from './ui/components/ModelManager.js';
+import { SelectMenu, type SelectMenuItem } from './ui/components/SelectMenu.js';
 import { CommandPalette, getDefaultCommands, type Command } from './ui/components/CommandPalette.js';
 import { SLASH_COMMANDS } from './ui/components/SlashMenu.js';
 import type { PwCodeConfig } from './config/defaults.js';
@@ -109,12 +110,21 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
   const [steps, setSteps] = useState(0);
   const [totalToolCalls, setTotalToolCalls] = useState(0);
 
-  // 模型菜单状态
-  const [modelMenu, setModelMenu] = useState<{
+  // 通用选择菜单状态（用于 /model, /replay, /export, /flows, /load-session 等）
+  const [selectMenu, setSelectMenu] = useState<{
     visible: boolean;
-    selectedIndex: number;
-    items: Array<{ label: string; value: string; provider: string; isCurrent: boolean }>;
-  }>({ visible: false, selectedIndex: 0, items: [] });
+    title: string;
+    items: SelectMenuItem[];
+    onSelect: (item: SelectMenuItem) => void;
+  }>({ visible: false, title: '', items: [], onSelect: () => {} });
+
+  const closeSelectMenu = useCallback(() => {
+    setSelectMenu(prev => ({ ...prev, visible: false }));
+  }, []);
+
+  const openPicker = useCallback((title: string, items: SelectMenuItem[], onSelect: (item: SelectMenuItem) => void) => {
+    setSelectMenu({ visible: true, title, items, onSelect });
+  }, []);
 
   // ModelManager 状态
   const [showModelManager, setShowModelManager] = useState(false);
@@ -267,6 +277,89 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     await agent.execute(input, callbacks);
   }, [config, addMsg, mcpManager, memoryManager]);
 
+  // ─── 斜杠命令辅助函数 ──────────────────────────────────
+
+  const doShowPage = useCallback(async (mode: string) => {
+    if (streaming) { addMsg({ role: 'system', content: '执行中，请稍后' }); return; }
+    addMsg({ role: 'system', content: `获取${mode === 'screenshot' ? '截图' : '快照'}...` });
+    try {
+      const toolName = mode === 'screenshot' ? 'playwright_screenshot' : 'playwright_snapshot';
+      const result = await mcpManager.callTool(toolName, {});
+      let text = '';
+      if (result?.content && Array.isArray(result.content)) {
+        text = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
+      } else {
+        text = JSON.stringify(result);
+      }
+      addMsg({ role: 'system', content: text.length > 500 ? text.slice(0, 500) + '...' : text });
+    } catch (e: any) {
+      addMsg({ role: 'system', content: `获取失败: ${e.message}` });
+    }
+  }, [streaming, mcpManager, addMsg]);
+
+  const flowActions = {
+    replay: async (name: string) => {
+      if (streaming) { addMsg({ role: 'system', content: '正在执行其他任务，请稍后' }); return; }
+      const flow = loadFlowFromDisk(config, name);
+      if (!flow) { addMsg({ role: 'system', content: `流程 "${name}" 不存在` }); return; }
+      const REPLAY_SKIP = new Set(['todo_write', 'todo_read', 'visible_html', 'snapshot', 'visible_text']);
+      const replaySteps = flow.steps.filter(s => !REPLAY_SKIP.has(s.tool));
+      addMsg({ role: 'system', content: `开始回放 "${name}" (${replaySteps.length} 步)...` });
+      setStreaming(true);
+      let ok = 0, fail = 0;
+      for (let i = 0; i < replaySteps.length; i++) {
+        const step = replaySteps[i];
+        setAction(`回放 ${i + 1}/${replaySteps.length}: ${step.tool}`);
+        try {
+          const result = await mcpManager.callTool(step.tool, step.args);
+          let brief = '';
+          if (result?.content && Array.isArray(result.content)) {
+            brief = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
+          }
+          brief = brief.length > 80 ? brief.slice(0, 80) + '...' : brief;
+          addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> ${brief}` });
+          ok++;
+        } catch (e: any) {
+          addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> [错误] ${e.message}` });
+          fail++;
+          break;
+        }
+      }
+      setAction('');
+      setStreaming(false);
+      addMsg({ role: 'system', content: `回放完成: ${ok} 成功${fail > 0 ? `, ${fail} 失败` : ''}` });
+    },
+
+    export: (name: string, lang: string) => {
+      const flow = loadFlowFromDisk(config, name);
+      if (!flow) { addMsg({ role: 'system', content: `流程 "${name}" 不存在` }); return; }
+      const code = generatePlaywrightScript(flow, lang);
+      const ext = lang === 'py' ? 'py' : 'ts';
+      const outPath = join(getFlowsDir(config), `${name}.${ext}`);
+      try {
+        writeFileSync(outPath, code, 'utf-8');
+        addMsg({ role: 'system', content: `已导出 ${lang} 脚本: ${outPath}\n${flow.steps.length} 步` });
+      } catch (e: any) {
+        addMsg({ role: 'system', content: `导出失败: ${e.message}` });
+      }
+    },
+
+    delete: (name: string) => {
+      if (deleteFlowFromDisk(config, name)) {
+        addMsg({ role: 'system', content: `已删除: ${name}` });
+      } else {
+        addMsg({ role: 'system', content: `流程 "${name}" 不存在` });
+      }
+    },
+
+    show: (name: string) => {
+      const f = loadFlowFromDisk(config, name);
+      if (!f) { addMsg({ role: 'system', content: `流程 "${name}" 不存在` }); return; }
+      const stepLines = f.steps.map((s, i) => `  ${i + 1}. ${s.tool}(${JSON.stringify(s.args).slice(0, 60)})`);
+      addMsg({ role: 'system', content: `流程: ${f.name}\n${stepLines.join('\n')}` });
+    },
+  };
+
   // ─── 斜杠命令 ──────────────────────────────────────────
 
   const handleSlash = useCallback(async (cmd: string) => {
@@ -282,16 +375,37 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
           addMsg({ role: 'system', content: `已切换: ${args[0]}` });
           await initLLM();
         } else {
-          const items: Array<{ label: string; value: string; provider: string; isCurrent: boolean }> = [];
+          const items: SelectMenuItem[] = [];
           for (const [pk, pc] of Object.entries(config.model.providers)) {
             for (const m of pc.models) {
+              const isCurrent = m === config.model.default && pk === config.model.provider;
               items.push({
-                label: `${m}  (${pk})`, value: m, provider: pk,
-                isCurrent: m === config.model.default && pk === config.model.provider,
+                label: `${isCurrent ? '* ' : '  '}${m}  (${pk})`,
+                value: `${pk}:${m}`,
+                description: isCurrent ? '当前' : undefined,
               });
             }
           }
-          setModelMenu({ visible: true, selectedIndex: 0, items });
+          if (items.length === 0) {
+            addMsg({ role: 'system', content: '没有已配置的模型。使用 /manage 添加。' });
+          } else {
+            openPicker('选择模型', items, async (item) => {
+              const [provider, model] = item.value.split(':');
+              config.model.default = model;
+              config.model.provider = provider;
+              closeSelectMenu();
+              try {
+                llmRef.current = await createLLMProvider(provider, {
+                  api_key: config.model.providers[provider]?.api_key,
+                  base_url: config.model.providers[provider]?.base_url || '',
+                  model,
+                });
+                addMsg({ role: 'system', content: `已切换: ${provider}/${model}` });
+              } catch (e: any) {
+                addMsg({ role: 'system', content: `切换失败: ${e.message}` });
+              }
+            });
+          }
         }
         break;
 
@@ -351,21 +465,17 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
 
       // ── 页面操作 ──
       case 'show': {
-        const mode = args[0] || 'snapshot';
-        if (streaming) { addMsg({ role: 'system', content: '执行中，请稍后' }); break; }
-        addMsg({ role: 'system', content: `获取${mode === 'screenshot' ? '截图' : '快照'}...` });
-        try {
-          const toolName = mode === 'screenshot' ? 'playwright_screenshot' : 'playwright_snapshot';
-          const result = await mcpManager.callTool(toolName, {});
-          let text = '';
-          if (result?.content && Array.isArray(result.content)) {
-            text = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
-          } else {
-            text = JSON.stringify(result);
-          }
-          addMsg({ role: 'system', content: text.length > 500 ? text.slice(0, 500) + '...' : text });
-        } catch (e: any) {
-          addMsg({ role: 'system', content: `获取失败: ${e.message}` });
+        const mode = args[0];
+        if (!mode) {
+          openPicker('查看页面', [
+            { label: '快照 (snapshot)', value: 'snapshot', description: '获取页面可访问性树' },
+            { label: '截图 (screenshot)', value: 'screenshot', description: '获取页面截图' },
+          ], async (item) => {
+            closeSelectMenu();
+            await doShowPage(item.value);
+          });
+        } else {
+          await doShowPage(mode);
         }
         break;
       }
@@ -395,41 +505,49 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
 
       case 'replay': {
         const name = args[0];
-        if (!name) { addMsg({ role: 'system', content: '用法: /replay <流程名称>' }); break; }
-        if (streaming) { addMsg({ role: 'system', content: '正在执行其他任务，请稍后' }); break; }
-        const flow = loadFlowFromDisk(config, name);
-        if (!flow) { addMsg({ role: 'system', content: `流程 "${name}" 不存在。用 /flows 查看可用流程。` }); break; }
-        addMsg({ role: 'system', content: `开始回放 "${name}" (${flow.steps.length} 步)...` });
-        setStreaming(true);
-        let ok = 0;
-        let fail = 0;
-        for (let i = 0; i < flow.steps.length; i++) {
-          const step = flow.steps[i];
-          setAction(`回放 ${i + 1}/${flow.steps.length}: ${step.tool}`);
-          try {
-            const result = await mcpManager.callTool(step.tool, step.args);
-            let brief = '';
-            if (result?.content && Array.isArray(result.content)) {
-              brief = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
-            }
-            brief = brief.length > 80 ? brief.slice(0, 80) + '...' : brief;
-            addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> ${brief}` });
-            ok++;
-          } catch (e: any) {
-            addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> [错误] ${e.message}` });
-            fail++;
-            break;
+        if (!name) {
+          const names = listFlowsFromDisk(config);
+          if (names.length === 0) {
+            addMsg({ role: 'system', content: '没有已保存的流程。执行任务后用 /save <名称> 保存。' });
+          } else {
+            openPicker('选择要回放的流程', names.map(n => ({
+              label: n,
+              value: n,
+              description: (() => { const f = loadFlowFromDisk(config, n); return f ? `${f.steps.length} 步` : ''; })(),
+            })), async (item) => {
+              closeSelectMenu();
+              await flowActions.replay(item.value);
+            });
           }
+          break;
         }
-        setAction('');
-        setStreaming(false);
-        addMsg({ role: 'system', content: `回放完成: ${ok} 成功${fail > 0 ? `, ${fail} 失败` : ''}` });
+        await flowActions.replay(name);
         break;
       }
 
       case 'export': {
         const rawName = args[0];
-        if (!rawName) { addMsg({ role: 'system', content: '用法: /export <流程名> [ts|py]\n示例: /export demo py\n也可: /export demo.py' }); break; }
+        if (!rawName) {
+          const names = listFlowsFromDisk(config);
+          if (names.length === 0) {
+            addMsg({ role: 'system', content: '没有已保存的流程。先执行任务，然后用 /save <名称> 保存。' });
+          } else {
+            openPicker('选择要导出的流程', names.map(n => ({
+              label: n,
+              value: n,
+              description: (() => { const f = loadFlowFromDisk(config, n); return f ? `${f.steps.length} 步` : ''; })(),
+            })), (flowItem) => {
+              openPicker(`导出 "${flowItem.value}" 的语言`, [
+                { label: 'TypeScript (.ts)', value: 'ts' },
+                { label: 'Python (.py)', value: 'py' },
+              ], (langItem) => {
+                closeSelectMenu();
+                flowActions.export(flowItem.value, langItem.value);
+              });
+            });
+          }
+          break;
+        }
 
         // 自动识别 .py/.ts 后缀
         let flowName = rawName;
@@ -437,31 +555,63 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         if (rawName.endsWith('.py')) { flowName = rawName.slice(0, -3); lang = 'py'; }
         else if (rawName.endsWith('.ts')) { flowName = rawName.slice(0, -3); lang = 'ts'; }
 
-        const flow = loadFlowFromDisk(config, flowName);
-        if (!flow) {
-          const available = listFlowsFromDisk(config);
-          if (available.length === 0) {
-            addMsg({ role: 'system', content: `没有已保存的流程。先执行任务，然后用 /save <名称> 保存。` });
-          } else {
-            addMsg({ role: 'system', content: `流程 "${flowName}" 不存在。可用流程: ${available.join(', ')}` });
-          }
-          break;
-        }
-        const code = generatePlaywrightScript(flow, lang);
-        const ext = lang === 'py' ? 'py' : 'ts';
-        const outPath = join(getFlowsDir(config), `${flowName}.${ext}`);
-        try {
-          writeFileSync(outPath, code, 'utf-8');
-          addMsg({ role: 'system', content: `已导出 ${lang} 脚本: ${outPath}\n${flow.steps.length} 步` });
-        } catch (e: any) {
-          addMsg({ role: 'system', content: `导出失败: ${e.message}` });
-        }
+        flowActions.export(flowName, lang);
         break;
       }
 
       case 'flows': {
-        const sub = args[0] || 'list';
+        const sub = args[0];
         const flowName = args[1];
+        if (!sub) {
+          // 无子命令 → 显示操作选择器
+          openPicker('流程管理', [
+            { label: '查看所有流程', value: 'list' },
+            { label: '回放流程', value: 'replay' },
+            { label: '导出流程', value: 'export' },
+            { label: '查看流程详情', value: 'show' },
+            { label: '删除流程', value: 'delete' },
+          ], (item) => {
+            closeSelectMenu();
+            if (item.value === 'list') {
+              const names = listFlowsFromDisk(config);
+              if (names.length === 0) {
+                addMsg({ role: 'system', content: '没有已保存的流程。执行任务后用 /save <名称> 保存。' });
+              } else {
+                const lines = names.map(n => {
+                  const f = loadFlowFromDisk(config, n);
+                  return f ? `  ${f.name}  (${f.steps.length} 步, ${f.created.slice(0, 10)})` : `  ${n}`;
+                });
+                addMsg({ role: 'system', content: `已保存的流程 (${names.length}):\n${lines.join('\n')}` });
+              }
+            } else if (item.value === 'replay' || item.value === 'export' || item.value === 'show' || item.value === 'delete') {
+              const names = listFlowsFromDisk(config);
+              if (names.length === 0) {
+                addMsg({ role: 'system', content: '没有已保存的流程。' });
+                return;
+              }
+              const actionLabel = item.value === 'replay' ? '回放' : item.value === 'export' ? '导出' : item.value === 'show' ? '查看' : '删除';
+              openPicker(`选择要${actionLabel}的流程`, names.map(n => ({
+                label: n,
+                value: n,
+                description: (() => { const f = loadFlowFromDisk(config, n); return f ? `${f.steps.length} 步` : ''; })(),
+              })), async (flowItem) => {
+                closeSelectMenu();
+                if (item.value === 'replay') await flowActions.replay(flowItem.value);
+                else if (item.value === 'export') {
+                  openPicker(`导出 "${flowItem.value}" 的语言`, [
+                    { label: 'TypeScript (.ts)', value: 'ts' },
+                    { label: 'Python (.py)', value: 'py' },
+                  ], (langItem) => {
+                    closeSelectMenu();
+                    flowActions.export(flowItem.value, langItem.value);
+                  });
+                } else if (item.value === 'show') flowActions.show(flowItem.value);
+                else if (item.value === 'delete') flowActions.delete(flowItem.value);
+              });
+            }
+          });
+          break;
+        }
         if (sub === 'list' || sub === 'ls') {
           const names = listFlowsFromDisk(config);
           if (names.length === 0) {
@@ -474,18 +624,30 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
             addMsg({ role: 'system', content: `已保存的流程 (${names.length}):\n${lines.join('\n')}` });
           }
         } else if (sub === 'delete' || sub === 'rm') {
-          if (!flowName) { addMsg({ role: 'system', content: '用法: /flows delete <名称>' }); break; }
-          if (deleteFlowFromDisk(config, flowName)) {
-            addMsg({ role: 'system', content: `已删除: ${flowName}` });
+          if (!flowName) {
+            const names = listFlowsFromDisk(config);
+            if (names.length === 0) { addMsg({ role: 'system', content: '没有已保存的流程。' }); break; }
+            openPicker('选择要删除的流程', names.map(n => ({ label: n, value: n })), (item) => {
+              closeSelectMenu();
+              flowActions.delete(item.value);
+            });
           } else {
-            addMsg({ role: 'system', content: `流程 "${flowName}" 不存在` });
+            flowActions.delete(flowName);
           }
         } else if (sub === 'show') {
-          if (!flowName) { addMsg({ role: 'system', content: '用法: /flows show <名称>' }); break; }
-          const f = loadFlowFromDisk(config, flowName);
-          if (!f) { addMsg({ role: 'system', content: `流程 "${flowName}" 不存在` }); break; }
-          const stepLines = f.steps.map((s, i) => `  ${i + 1}. ${s.tool}(${JSON.stringify(s.args).slice(0, 60)})`);
-          addMsg({ role: 'system', content: `流程: ${f.name}\n${stepLines.join('\n')}` });
+          if (!flowName) {
+            const names = listFlowsFromDisk(config);
+            if (names.length === 0) { addMsg({ role: 'system', content: '没有已保存的流程。' }); break; }
+            openPicker('选择要查看的流程', names.map(n => ({
+              label: n, value: n,
+              description: (() => { const f = loadFlowFromDisk(config, n); return f ? `${f.steps.length} 步` : ''; })(),
+            })), (item) => {
+              closeSelectMenu();
+              flowActions.show(item.value);
+            });
+          } else {
+            flowActions.show(flowName);
+          }
         } else {
           addMsg({ role: 'system', content: '用法: /flows [list|delete|show] [名称]' });
         }
@@ -568,11 +730,27 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       case 'load-session': {
         const sessionName = args[0];
         if (!sessionName) {
-          const sessions = listSessionsFromDisk();
+          const sessions = listSessionsFromDisk().filter(s => s !== AUTO_SESSION_NAME);
           if (sessions.length === 0) {
             addMsg({ role: 'system', content: '没有已保存的会话。用 /save-session [名称] 保存。' });
           } else {
-            addMsg({ role: 'system', content: `已保存的会话:\n${sessions.map(s => `  ${s}`).join('\n')}` });
+            openPicker('选择要加载的会话', sessions.map(s => ({
+              label: s,
+              value: s,
+              description: (() => {
+                const msgs = loadSessionFromDisk(s);
+                return msgs ? `${msgs.length} 条消息` : '';
+              })(),
+            })), (item) => {
+              closeSelectMenu();
+              const loaded = loadSessionFromDisk(item.value);
+              if (loaded) {
+                historyRef.current = loaded;
+                setMsgList(loaded);
+                setScroll(0);
+                addMsg({ role: 'system', content: `已加载会话: ${item.value} (${loaded.length} 条消息)` });
+              }
+            });
           }
           break;
         }
@@ -694,31 +872,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     }
   }, { isActive: paletteVisible });
 
-  useInput((input, key) => {
-    if (key.upArrow) {
-      setModelMenu(prev => ({ ...prev, selectedIndex: Math.max(0, prev.selectedIndex - 1) }));
-    } else if (key.downArrow) {
-      setModelMenu(prev => ({ ...prev, selectedIndex: Math.min(prev.items.length - 1, prev.selectedIndex + 1) }));
-    } else if (key.return) {
-      const selected = modelMenu.items[modelMenu.selectedIndex];
-      if (!selected) return;
-      config.model.default = selected.value;
-      config.model.provider = selected.provider;
-      setModelMenu({ visible: false, selectedIndex: 0, items: [] });
-      createLLMProvider(config.model.provider, {
-        api_key: config.model.providers[config.model.provider]?.api_key,
-        base_url: config.model.providers[config.model.provider]?.base_url || '',
-        model: config.model.default,
-      }).then(provider => {
-        llmRef.current = provider;
-        addMsg({ role: 'system', content: `已切换: ${config.model.provider}/${selected.value}` });
-      }).catch(e => {
-        addMsg({ role: 'system', content: `切换失败: ${e.message}` });
-      });
-    } else if (key.escape) {
-      setModelMenu({ visible: false, selectedIndex: 0, items: [] });
-    }
-  }, { isActive: modelMenu.visible });
+  // SelectMenu 内部的键盘处理由组件自身 useInput 负责，无需外部监听
 
   // 全局快捷键
   useInput((input, key) => {
@@ -734,7 +888,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     if (key.pageDown) setScroll(s => Math.max(0, s - 15));
     if (key.upArrow) setScroll(s => s + 1);
     if (key.downArrow) setScroll(s => Math.max(0, s - 1));
-  }, { isActive: !streaming && !modelMenu.visible && !showModelManager && !paletteVisible });
+  }, { isActive: !streaming && !selectMenu.visible && !showModelManager && !paletteVisible });
 
   const showCount = 20;
   const end = Math.max(0, msgList.length - scroll);
@@ -783,28 +937,14 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         {scroll > 0 && <Box justifyContent="center"><Text color={theme.colors.muted}>已滚动 | PageDown 回到底部</Text></Box>}
       </Box>
 
-      {/* 模型选择菜单 */}
-      {modelMenu.visible && (
-        <Box flexDirection="column" borderStyle="round" borderColor={theme.colors.primary} paddingX={1} marginBottom={1}>
-          <Text bold color={theme.colors.primary}>选择模型</Text>
-          {modelMenu.items.map((item, i) => (
-            <Box key={i} paddingLeft={1}>
-              <Text
-                color={i === modelMenu.selectedIndex ? theme.colors.primary : item.isCurrent ? theme.colors.success : theme.colors.foreground}
-                bold={i === modelMenu.selectedIndex}
-              >
-                {i === modelMenu.selectedIndex ? '> ' : '  '}
-                {item.isCurrent ? '* ' : '  '}
-                {item.label}
-                {item.isCurrent ? ' (当前)' : ''}
-              </Text>
-            </Box>
-          ))}
-          <Box paddingTop={1}>
-            <Text color={theme.colors.muted}>上下选择 | Enter 确认 | Esc 取消</Text>
-          </Box>
-        </Box>
-      )}
+      {/* 通用选择菜单 */}
+      <SelectMenu
+        visible={selectMenu.visible}
+        title={selectMenu.title}
+        items={selectMenu.items}
+        onSelect={selectMenu.onSelect}
+        onClose={closeSelectMenu}
+      />
 
       {/* 命令面板（Ctrl+K） */}
       {paletteVisible && (
@@ -818,7 +958,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       )}
 
       {/* 动作行 */}
-      {(action || streaming) && !modelMenu.visible && !paletteVisible && (
+      {(action || streaming) && !selectMenu.visible && !paletteVisible && (
         <Box paddingX={1}>
           <Text color={theme.colors.secondary}>{action || '思考中...'}</Text>
           {steps > 0 && <Text color={theme.colors.muted}> | {steps} 工具调用</Text>}
@@ -826,7 +966,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       )}
 
       {/* 输入框 */}
-      {!modelMenu.visible && (
+      {!selectMenu.visible && (
         <InputBox
           onSubmit={handleInput}
           onSlashCommand={handleSlash}
@@ -837,7 +977,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       )}
 
       {/* 底部状态行 */}
-      {!modelMenu.visible && !showModelManager && (
+      {!selectMenu.visible && !showModelManager && (
         <Box paddingX={1} justifyContent="space-between">
           <Text color={theme.colors.muted}>{config.model.provider}/{config.model.default}</Text>
           <Text color={theme.colors.muted}>{toolsRef.current.length} tools</Text>
