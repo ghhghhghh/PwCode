@@ -30,7 +30,7 @@ interface ChatMessage {
   timestamp: number;
 }
 
-// ─── 流程存储 ──────────────────────────────────────────────
+// ─── 流程存储 ─────
 
 function getFlowsDir(config: PwCodeConfig): string {
   return config.recording.storage_path.replace('~', homedir());
@@ -60,7 +60,7 @@ function deleteFlowFromDisk(config: PwCodeConfig, name: string): boolean {
   try { unlinkSync(path); return true; } catch { return false; }
 }
 
-// ─── 会话存储 ──────────────────────────────────────────────
+// ─── 会话存储 ──────
 
 function getSessionDir(): string {
   return join(homedir(), '.pwcode', 'sessions');
@@ -88,7 +88,9 @@ function listSessionsFromDisk(): string[] {
 
 /** 自动保存当前会话到 _current.json */
 function autoSaveSession(messages: ChatMessage[]): void {
-  try { saveSessionToDisk(AUTO_SESSION_NAME, messages); } catch {}
+  try { saveSessionToDisk(AUTO_SESSION_NAME, messages); } catch (e) {
+    console.error('[App] 自动保存会话失败:', e);
+  }
 }
 
 /** 启动时恢复上次会话 */
@@ -97,9 +99,9 @@ function autoRestoreSession(): ChatMessage[] {
   return messages || [];
 }
 
-// ─── 导出代码生成 ──────────────────────────────────────────
+// ─── 导出代码生成 ────
 
-// ─── App 组件 ──────────────────────────────────────────────
+// ─── App 组件 ────
 
 export function App({ config, mcpManager, memoryManager }: AppProps) {
   const { exit } = useApp();
@@ -178,7 +180,9 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
           required: t.inputSchema?.required || [],
         },
       }));
-    } catch {}
+    } catch (e) {
+      console.error('[App] 加载工具列表失败:', e);
+    }
   }, [mcpManager]);
 
   const addMsg = useCallback((msg: Omit<ChatMessage, 'timestamp'>) => {
@@ -188,7 +192,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     setScroll(0);
   }, []);
 
-  // ─── ReAct 循环 ────────────────────────────────────────
+  // ─── ReAct 循环 ────
 
   const handleInput = useCallback(async (input: string) => {
     if (!llmRef.current) {
@@ -277,7 +281,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     await agent.execute(input, callbacks);
   }, [config, addMsg, mcpManager, memoryManager]);
 
-  // ─── 斜杠命令辅助函数 ──────────────────────────────────
+  // ─── 斜杠命令辅助函数 ──────
 
   const doShowPage = useCallback(async (mode: string) => {
     if (streaming) { addMsg({ role: 'system', content: '执行中，请稍后' }); return; }
@@ -302,7 +306,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       if (streaming) { addMsg({ role: 'system', content: '正在执行其他任务，请稍后' }); return; }
       const flow = loadFlowFromDisk(config, name);
       if (!flow) { addMsg({ role: 'system', content: `流程 "${name}" 不存在` }); return; }
-      const REPLAY_SKIP = new Set(['todo_write', 'todo_read', 'visible_html', 'snapshot', 'visible_text']);
+      const REPLAY_SKIP = new Set(['todo_write', 'todo_read', 'playwright_visible_html', 'playwright_snapshot', 'playwright_visible_text']);
       const replaySteps = flow.steps.filter(s => !REPLAY_SKIP.has(s.tool));
       addMsg({ role: 'system', content: `开始回放 "${name}" (${replaySteps.length} 步)...` });
       setStreaming(true);
@@ -360,7 +364,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     },
   };
 
-  // ─── 斜杠命令 ──────────────────────────────────────────
+  // ─── 斜杠命令 ──────
 
   const handleSlash = useCallback(async (cmd: string) => {
     const parts = cmd.slice(1).split(/\s+/);
@@ -784,7 +788,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     }
   }, [config, initLLM, addMsg, streaming, totalToolCalls, mcpManager, memoryManager, loadTools]);
 
-  // ─── ModelManager 回调 ──────────────────────────────────
+  // ─── ModelManager 回调 ────
 
   const handleModelSelect = useCallback(async (provider: string, model: string) => {
     config.model.default = model;
@@ -840,7 +844,7 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
     }
   }, [config, addMsg]);
 
-  // ─── CommandPalette 回调 ────────────────────────────────
+  // ─── CommandPalette 回调 ─────
 
   const handlePaletteSelect = useCallback((command: Command) => {
     setPaletteVisible(false);

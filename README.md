@@ -4,7 +4,7 @@
 
 内置 Playwright MCP（`@executeautomation/playwright-mcp-server`），零配置启动。
 
-## 安装（还未上传）
+## 安装（未上传）
 
 ```bash
 npm install -g pwcode

@@ -2,7 +2,7 @@
 
 /**
  * PwCode CLI 入口
- * 像 Claude Code 一样操控浏览器
+ * 
  */
 
 import { Command } from 'commander';
@@ -10,6 +10,8 @@ import { chatCommand } from './commands/chat.js';
 import { loadConfig } from './config/loader.js';
 import { setLogLevel, LogLevel } from './utils/logger.js';
 import { loadFlow, listFlows, deleteFlow, renameFlow, generatePlaywrightScript } from './flows/manager.js';
+import { MCPManager } from './mcp/manager.js';
+import { getConfigLoader } from './config/loader.js';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -17,7 +19,7 @@ const program = new Command();
 
 program
   .name('pwcode')
-  .description('AI 浏览器自动化 CLI 工具 - 像 Claude Code 一样操控浏览器')
+  .description('AI 浏览器自动化 CLI 工具')
   .version('1.0.0');
 
 // 全局选项
@@ -64,11 +66,35 @@ program
       process.exit(1);
     }
     console.log(`[PwCode] 回放流程: ${flow.name} (${flow.steps.length} 步)`);
-    console.log(`[PwCode] 提示: CLI 回放需要 MCP 连接。建议在 TUI 中使用 /replay 命令。`);
-    for (let i = 0; i < flow.steps.length; i++) {
-      const step = flow.steps[i];
-      console.log(`  [${i + 1}/${flow.steps.length}] ${step.tool}(${JSON.stringify(step.args).slice(0, 60)})`);
+    const REPLAY_SKIP = new Set(['todo_write', 'todo_read', 'playwright_visible_html', 'playwright_snapshot', 'playwright_visible_text']);
+    const replaySteps = flow.steps.filter(s => !REPLAY_SKIP.has(s.tool));
+    const mcpManager = new MCPManager(config);
+    try {
+      await mcpManager.startAll();
+    } catch (error) {
+      console.error('[PwCode] MCP 服务器启动失败:', error);
+      process.exit(1);
     }
+    let ok = 0, fail = 0;
+    for (let i = 0; i < replaySteps.length; i++) {
+      const step = replaySteps[i];
+      try {
+        const result = await mcpManager.callTool(step.tool, step.args);
+        let brief = '';
+        if (result?.content && Array.isArray(result.content)) {
+          brief = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
+        }
+        brief = brief.length > 80 ? brief.slice(0, 80) + '...' : brief;
+        console.log(`  [${i + 1}/${replaySteps.length}] ${step.tool} -> ${brief}`);
+        ok++;
+      } catch (e: any) {
+        console.error(`  [${i + 1}/${replaySteps.length}] ${step.tool} -> [错误] ${e.message}`);
+        fail++;
+        break;
+      }
+    }
+    console.log(`[PwCode] 回放完成: ${ok} 成功${fail > 0 ? `, ${fail} 失败` : ''}`);
+    await mcpManager.stopAll();
   });
 
 // export 子命令
@@ -185,20 +211,40 @@ program
   .argument('[action]', '操作 (list|add|remove)')
   .argument('[name]', '服务器名称')
   .action(async (action?: string, name?: string) => {
-    console.log('[PwCode] MCP 管理');
-    // TODO: 实现 MCP 管理
+    const config = loadConfig();
+    const op = action || 'list';
+    switch (op) {
+      case 'list':
+      case 'ls':
+        if (config.mcp_servers.length === 0) {
+          console.log('[PwCode] 没有配置额外的 MCP 服务器。使用 `pwcode mcp add <entry>` 添加。');
+        } else {
+          console.log(`[PwCode] 已配置的 MCP 服务器 (${config.mcp_servers.length}):`);
+          for (const s of config.mcp_servers) {
+            console.log(`  - ${s}`);
+          }
+        }
+        break;
+      case 'add':
+        if (!name) { console.error('[PwCode] 用法: pwcode mcp add <服务器入口路径>'); process.exit(1); }
+        config.mcp_servers.push(name);
+        getConfigLoader().save(config);
+        console.log(`[PwCode] 已添加: ${name}`);
+        break;
+      case 'remove':
+      case 'rm':
+        if (!name) { console.error('[PwCode] 用法: pwcode mcp remove <名称或路径>'); process.exit(1); }
+        const idx = config.mcp_servers.indexOf(name);
+        if (idx === -1) { console.error(`[PwCode] 未找到: ${name}`); process.exit(1); }
+        config.mcp_servers.splice(idx, 1);
+        getConfigLoader().save(config);
+        console.log(`[PwCode] 已移除: ${name}`);
+        break;
+      default:
+        console.error('[PwCode] 未知操作。可用: list, add, remove');
+        process.exit(1);
+    }
   });
 
-// 解析命令行参数
+// 解析命令行参数（chat 是 isDefault，无参数时自动触发 action）
 program.parse();
-
-// 如果没有参数，启动 chat
-if (!process.argv.slice(2).length) {
-  chatCommand(undefined, {
-    config: program.opts().config,
-    model: program.opts().model,
-    provider: program.opts().provider,
-    headless: program.opts().headless,
-    verbose: program.opts().verbose,
-  });
-}

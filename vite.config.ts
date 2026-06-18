@@ -19,12 +19,12 @@ export default defineConfig({
           'react',
           'react/jsx-runtime',
           'ink',
-          'ink-text-input',
+
           '@anthropic-ai/sdk',
           'openai',
           '@modelcontextprotocol/sdk',
           '@executeautomation/playwright-mcp-server',
-          'chalk',
+
           'commander',
           'js-yaml',
           'yaml',

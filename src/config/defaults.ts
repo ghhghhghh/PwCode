@@ -1,6 +1,6 @@
 /**
  * PwCode 默认配置
- * 严格按照 PwCode.md 第7节配置文件参考
+ * 
  */
 
 export interface ModelProviderConfig {
@@ -56,7 +56,6 @@ export interface MemoryConfig {
   consolidation_trigger: {
     on_success: boolean;
     on_user_command: boolean;
-    nudge_interval_seconds: number;
   };
 }
 
@@ -134,9 +133,9 @@ export function getDefaultConfig(): PwCodeConfig {
       step_display: 'compact',
     },
     memory: {
-      episodic_db_path: '~/.pwcode/memory/episodic.db',
-      vector_provider: 'chroma',
-      vector_db_path: '~/.pwcode/memory/vector',
+      episodic_db_path: '~/.pwcode/memory/episodic.jsonl',
+      vector_provider: '',
+      vector_db_path: '',
       freeze_files: {
         user: '~/.pwcode/memory/USER.md',
         env: '~/.pwcode/memory/ENV.md',
@@ -145,7 +144,6 @@ export function getDefaultConfig(): PwCodeConfig {
       consolidation_trigger: {
         on_success: true,
         on_user_command: true,
-        nudge_interval_seconds: 120,
       },
     },
     shortcuts: [],

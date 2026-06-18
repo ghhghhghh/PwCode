@@ -236,7 +236,6 @@ describe('AgentLoop - basic execution', () => {
   });
 
   it('should not record aborted tasks in memory', async () => {
-    // Provider with delay so stop() can interrupt
     let callCount = 0;
     const provider: LLMProvider = {
       createMessage: vi.fn(() => {
@@ -261,10 +260,8 @@ describe('AgentLoop - basic execution', () => {
       providerName: 'test',
     });
 
-    // Stop after 150ms
-    const stopTimer = setTimeout(() => loop.stop(), 150);
+    setImmediate(() => loop.stop());
     await loop.execute('打开 example.com', callbacks);
-    clearTimeout(stopTimer);
 
     expect(callbacks.completions[0].aborted).toBe(true);
     expect(memory.recordTaskExecution).not.toHaveBeenCalled();
@@ -329,7 +326,6 @@ describe('AgentLoop - overflow protection', () => {
 
 describe('AgentLoop - stop mechanism', () => {
   it('should stop execution when stop() is called', async () => {
-    // Provider that returns tool_use with delay so stop() can interrupt
     let callCount = 0;
     const provider: LLMProvider = {
       createMessage: vi.fn(() => {
@@ -354,14 +350,11 @@ describe('AgentLoop - stop mechanism', () => {
       providerName: 'test',
     });
 
-    // Stop after 200ms (should interrupt during 2nd or 3rd iteration)
-    const stopTimer = setTimeout(() => loop.stop(), 200);
+    setImmediate(() => loop.stop());
     await loop.execute('test', callbacks);
-    clearTimeout(stopTimer);
 
     expect(callbacks.completions[0].aborted).toBe(true);
     expect(callbacks.completions[0].success).toBe(false);
-    // Should have stopped before completing all iterations
     expect(callbacks.toolCalls.length).toBeLessThan(5);
   });
 });

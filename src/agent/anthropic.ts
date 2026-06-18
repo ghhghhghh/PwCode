@@ -212,9 +212,24 @@ export class AnthropicProvider implements LLMProvider {
         }
       }
     } catch (error: any) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const status = error?.status || error?.statusCode || error?.response?.status;
+      const responseBody = error?.response?.data || error?.error || error?.body;
+
+      if (status === 401 || status === 403 || msg.includes('API key') || msg.includes('authentication')) {
+        const detail = responseBody ? JSON.stringify(responseBody) : msg;
+        throw new Error(
+          `API 认证失败 (${status || '401'})\n` +
+          `  地址: ${this.config.base_url}\n` +
+          `  详情: ${detail}`
+        );
+      }
+      if (status === 429 || msg.includes('rate') || msg.includes('too many')) {
+        throw new Error(`API 限流: ${msg}`);
+      }
       yield {
         type: 'error',
-        error: error.message,
+        error: msg,
       };
     }
   }

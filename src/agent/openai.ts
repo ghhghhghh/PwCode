@@ -1,6 +1,6 @@
 /**
  * OpenAI LLM Provider 实现
- * 参考 browser-cli 实现
+ * 
  */
 
 import OpenAI from 'openai';

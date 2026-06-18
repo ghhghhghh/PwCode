@@ -108,8 +108,8 @@ describe('Flow Manager', () => {
       expect(code).toContain('Username field');
       expect(code).toContain('admin');
       expect(code).toContain('getByText("Submit button").click()');
-      // snapshot steps should be skipped, no page.content()
-      expect(code).not.toContain('page.content()');
+      // snapshot steps should be skipped
+      expect(code).not.toContain('playwright_snapshot');
     });
 
     it('should generate Python script with await and get_by_text locators', () => {
@@ -122,8 +122,7 @@ describe('Flow Manager', () => {
       expect(code).toContain('get_by_text("Submit button").click()');
       // Python should have await on all async calls
       expect(code).toContain('await page.get_by_text');
-      // snapshot steps should be skipped
-      expect(code).not.toContain('page.content()');
+      expect(code).not.toContain('playwright_snapshot');
     });
 
     it('should handle type tool', () => {

@@ -89,7 +89,7 @@ export class AgentLoop {
   private isRunning: boolean = false;
   private abortController: AbortController | null = null;
 
-  // ─── 任务追踪（用于记忆写入） ────────────────────────
+  // ─── 任务追踪（用于记忆写入） ───
   private taskToolSequence: string[] = [];
   private taskToolDetails: TaskStepDetail[] = [];
   private taskFailedSteps: TaskStepDetail[] = [];
@@ -158,6 +158,11 @@ export class AgentLoop {
         // 尝试从输入中提取域名
         this.taskDomain = this.extractDomain(input);
       }
+
+      // 设置工作记忆的 task_progress
+      this.memory.updateWorkingMemory({
+        task_progress: input.length > 80 ? input.slice(0, 80) + '...' : input,
+      });
 
       this.messages.push({ role: 'user', content: input });
 
@@ -760,21 +765,40 @@ export class AgentLoop {
     return buildMemoryContext(episodicResults, skillMatches);
   }
 
-  private updateWorkingMemory(toolName: string, input: Record<string, any>): void {
+  private updateWorkingMemory(toolName: string, toolInput: Record<string, any>): void {
     this.memory.incrementStepCount();
 
+    const toolDescriptions: Record<string, string> = {
+      playwright_navigate: '导航到页面',
+      browser_navigate: '导航到页面',
+      playwright_click: '点击元素',
+      browser_click: '点击元素',
+      playwright_fill: '填写输入框',
+      browser_fill: '填写输入框',
+      playwright_type: '输入文本',
+      browser_type: '输入文本',
+      playwright_snapshot: '获取页面快照',
+      browser_snapshot: '获取页面快照',
+      playwright_screenshot: '截图',
+      browser_screenshot: '截图',
+      playwright_evaluate: '执行脚本',
+      browser_evaluate: '执行脚本',
+    };
+
+    const actionLabel = toolDescriptions[toolName] || toolName;
+
     if (toolName.includes('navigate') || toolName.includes('goto')) {
-      const url = input.url || '';
+      const url = toolInput.url || '';
       this.memory.updateWorkingMemory({
         current_url: url,
-        last_action: `${toolName}: ${url}`,
+        last_action: `${actionLabel}: ${url}`,
+        task_progress: `正在 ${actionLabel}: ${url}`,
       });
-      // 同时更新任务域名追踪
       if (!this.taskDomain) {
         this.taskDomain = this.extractDomain(url);
       }
     } else {
-      const argsBrief = Object.entries(input)
+      const argsBrief = Object.entries(toolInput)
         .slice(0, 3)
         .map(([k, v]) => `${k}=${typeof v === 'string' ? v.slice(0, 30) : String(v).slice(0, 30)}`)
         .join(', ');

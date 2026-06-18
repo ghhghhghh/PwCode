@@ -12,7 +12,7 @@ interface InputBoxProps {
 }
 
 /**
- * 自定义文本输入框，方式完全参照 browser-cli 的成熟实现：
+ * 自定义文本输入框：
  * - 单个 useInput（isActive: !isStreaming），不使用 ref
  * - Ink 每次渲染重新注册回调，直接读 state 不会产生 stale closure
  * - 全局中断（Ctrl+C / Esc）由 app.tsx 的 useInput 处理，此处不重复

@@ -236,7 +236,7 @@ export function generatePlaywrightScript(flow: Flow, lang: string): string {
 
   // 内部工具集合：不出现在脚本中
   const INTERNAL_TOOLS = new Set([
-    'todo_write', 'todo_read', 'visible_html', 'snapshot', 'visible_text',
+    'todo_write', 'todo_read', 'playwright_visible_html', 'playwright_snapshot', 'playwright_visible_text',
   ]);
 
   // 队列式步骤注释：todo_write 中的 in_progress 描述存入队列，

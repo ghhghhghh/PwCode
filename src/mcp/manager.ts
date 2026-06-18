@@ -64,10 +64,10 @@ export class MCPManager {
 
     try {
       const transport = new StdioClientTransport({
-        command: 'node',
+        command: process.execPath,
         args: [this.playwrightEntry],
         env: {
-          ...process.env,
+          ...(process.env as Record<string, string>),
           HEADLESS: this.config.browser.headless ? 'true' : 'false',
         },
       });
@@ -100,8 +100,35 @@ export class MCPManager {
    * 启动自定义 MCP 服务器
    */
   private async startServer(serverPath: string): Promise<void> {
-    // 自定义服务器启动逻辑
-    console.log(`[MCP] 启动自定义服务器: ${serverPath}`);
+    try {
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [serverPath],
+        env: Object.assign({}, process.env) as Record<string, string>,
+      });
+
+      const client = new Client(
+        { name: 'pwcode-custom', version: '1.0.0' },
+        { capabilities: {} }
+      );
+
+      await client.connect(transport);
+
+      const toolsResult = await client.listTools();
+      const tools = toolsResult.tools || [];
+
+      this.servers.set(serverPath, {
+        name: serverPath,
+        transport,
+        client,
+        tools,
+      });
+
+      console.log(`[MCP] 自定义服务器已启动: ${serverPath}，可用工具: ${tools.length}`);
+    } catch (error) {
+      console.error(`[MCP] 启动自定义服务器失败 ${serverPath}:`, error);
+      throw error;
+    }
   }
 
   /**
@@ -127,7 +154,11 @@ export class MCPManager {
     this.toolIndex.clear();
     for (const server of this.servers.values()) {
       for (const tool of server.tools) {
-        this.toolIndex.set(tool.name, server);
+        const qualifiedName = `${server.name}_${tool.name}`;
+        if (!this.toolIndex.has(tool.name)) {
+          this.toolIndex.set(tool.name, server);
+        }
+        this.toolIndex.set(qualifiedName, server);
       }
     }
   }

@@ -18,7 +18,9 @@ import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import type { PwCodeConfig } from '../config/defaults.js';
 
-// ─── 类型定义 ────────────────────────────────────────────
+let episodicWriteLock: Promise<void> = Promise.resolve();
+
+// ─── 类型定义 ────
 
 export interface WorkingMemory {
   current_url: string;
@@ -81,7 +83,7 @@ export interface TaskExecutionRecord {
   domain?: string;         // 如果涉及特定域名
 }
 
-// ─── 搜索参数 ────────────────────────────────────────────
+// ─── 搜索参数 ────
 
 /** 时间衰减半衰期（天）：30 天前的记忆权重降为一半 */
 const TIME_DECAY_HALFLIFE_DAYS = 30;
@@ -115,12 +117,12 @@ export class MemoryManager {
       env: config.memory.freeze_files.env.replace('~', home),
     };
     this.skillPath = config.memory.skill_path.replace('~', home);
-    this.episodicFilePath = config.memory.episodic_db_path.replace('~', home).replace('.db', '.jsonl');
+    this.episodicFilePath = config.memory.episodic_db_path.replace('~', home);
 
     this.ensureDirectories();
   }
 
-  // ─── 初始化 ────────────────────────────────────────────
+  // ─── 初始化 ───
 
   private ensureDirectories(): void {
     const dirs = [
@@ -136,7 +138,7 @@ export class MemoryManager {
     }
   }
 
-  // ─── 语义记忆（冻结文件） ──────────────────────────────
+  // ─── 语义记忆（冻结文件） ──────
 
   getContext(): string {
     const parts: string[] = [];
@@ -174,7 +176,7 @@ export class MemoryManager {
     catch (e) { console.error('[Memory] 保存环境信息失败:', e); }
   }
 
-  // ─── 工作记忆 ──────────────────────────────────────────
+  // ─── 工作记忆 ──────
 
   private getWorkingMemorySummary(): string {
     const parts: string[] = [];
@@ -197,7 +199,7 @@ export class MemoryManager {
     this.workingMemory = { current_url: '', task_progress: '', last_action: '', step_count: 0 };
   }
 
-  // ─── 情景记忆（核心增强） ──────────────────────────────
+  // ─── 情景记忆（核心增强） ────
 
   /**
    * 加载情景记忆到内存缓存（懒加载，首次调用时读取文件）
@@ -223,20 +225,27 @@ export class MemoryManager {
    * 保存情景记忆（同时写文件和更新缓存）
    */
   saveEpisodic(memory: EpisodicMemory): void {
-    try {
-      if (!existsSync(dirname(this.episodicFilePath))) {
-        mkdirSync(dirname(this.episodicFilePath), { recursive: true });
-      }
-
-      const line = JSON.stringify(memory) + '\n';
-      appendFileSync(this.episodicFilePath, line, 'utf-8');
-
-      // 同步更新缓存
-      const cache = this.loadEpisodicCache();
-      cache.push(memory);
-    } catch (error) {
-      console.error('[Memory] 保存情景记忆失败:', error);
+    // 去重检测：相同摘要的最近记录不再重复保存
+    const cache = this.loadEpisodicCache();
+    const recent = cache.filter(m => m.summary === memory.summary).slice(-3);
+    if (recent.length >= 3) {
+      return;
     }
+
+    episodicWriteLock = episodicWriteLock.then(() => {
+      try {
+        if (!existsSync(dirname(this.episodicFilePath))) {
+          mkdirSync(dirname(this.episodicFilePath), { recursive: true });
+        }
+
+        const line = JSON.stringify(memory) + '\n';
+        appendFileSync(this.episodicFilePath, line, 'utf-8');
+
+        cache.push(memory);
+      } catch (error) {
+        console.error('[Memory] 保存情景记忆失败:', error);
+      }
+    }).catch(() => {});
   }
 
   /**
@@ -333,12 +342,16 @@ export class MemoryManager {
    * 技能提炼：同一模式成功 2+ 次时自动提炼为技能
    */
   private tryExtractSkill(record: TaskExecutionRecord, keywords: string[]): void {
-    // 查找相似的成功历史
-    const similar = this.searchEpisodic(record.userInput, 5)
+    // 查找相似的成功历史（不包括当前刚保存的记录）
+    const allSimilar = this.searchEpisodic(record.userInput, 10)
       .filter(m => m.result === 'success' && m.tool_sequence && m.tool_sequence.length >= 2);
 
-    // 需要至少 2 次相似的成功记录（包括当前这次）
-    if (similar.length < 2) return;
+    // 排除当前记录（id 匹配）
+    const currentId = `task_${Math.floor(Date.now() / 1000) * 1000}`;
+    const similar = allSimilar.filter(m => !m.id.startsWith(currentId.slice(0, -3)));
+
+    // 需要至少 1 次相似的成功历史记录（不算当前这次）
+    if (similar.length < 1) return;
 
     // 检查是否已有对应技能
     const existingSkills = this.matchSkills(record.userInput);
@@ -374,7 +387,7 @@ export class MemoryManager {
     this.saveSkill(skill);
   }
 
-  // ─── 技能记忆 ──────────────────────────────────────────
+  // ─── 技能记忆 ─────
 
   saveSkill(skill: SkillMemory): void {
     try {
@@ -405,18 +418,20 @@ ${skill.steps.map((s, i) => `  ${i + 1}. ${s}`).join('\n')}
   }
 
   private parseSkill(content: string, name: string): SkillMemory {
-    const lines = content.split('\n');
+    const lines = content.trim().split('\n');
     let domain = '';
     let successRate = 0;
     const steps: string[] = [];
 
     for (const line of lines) {
-      if (line.startsWith('- domain:')) domain = line.split(':')[1]?.trim() || '';
-      else if (line.startsWith('- success_rate:')) {
-        const match = line.match(/(\d+)%/);
+      if (line.startsWith('- domain:')) {
+        domain = line.split(':').slice(1).join(':').trim() || '';
+      } else if (line.startsWith('- success_rate:')) {
+        const trimmed = line.split(':').slice(1).join(':').trim();
+        const match = trimmed.match(/(\d+)/);
         if (match) successRate = parseInt(match[1]);
-      } else if (line.match(/^\s+\d+\.\s/)) {
-        steps.push(line.replace(/^\s+\d+\.\s/, ''));
+      } else if (line.match(/^\s+\d+[.)]\s/)) {
+        steps.push(line.replace(/^\s+\d+[.)]\s/, ''));
       }
     }
 
