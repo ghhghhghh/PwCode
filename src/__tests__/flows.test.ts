@@ -107,7 +107,7 @@ describe('Flow Manager', () => {
       expect(code).toContain('https://example.com/login');
       expect(code).toContain('Username field');
       expect(code).toContain('admin');
-      expect(code).toContain('getByText("Submit button").click()');
+      expect(code).toContain('getByText("Submit button").first().click()');
       // snapshot steps should be skipped
       expect(code).not.toContain('playwright_snapshot');
     });
@@ -119,7 +119,7 @@ describe('Flow Manager', () => {
       expect(code).toContain('async def main()');
       expect(code).toContain('await page.goto');
       expect(code).toContain('https://example.com/login');
-      expect(code).toContain('get_by_text("Submit button").click()');
+      expect(code).toContain('get_by_text("Submit button").first.click()');
       // Python should have await on all async calls
       expect(code).toContain('await page.get_by_text');
       expect(code).not.toContain('playwright_snapshot');
@@ -211,10 +211,10 @@ describe('Flow Manager', () => {
       };
 
       const tsCode = generatePlaywrightScript(flow, 'ts');
-      expect(tsCode).toContain('getByRole("button", { name: "Submit" }).click()');
+      expect(tsCode).toContain('getByRole("button", { name: "Submit" }).first().click()');
 
       const pyCode = generatePlaywrightScript(flow, 'py');
-      expect(pyCode).toContain('get_by_role("button", name="Submit").click()');
+      expect(pyCode).toContain('get_by_role("button", name="Submit").first.click()');
     });
 
     it('should use getByTestId when element has testId', () => {
@@ -325,6 +325,202 @@ some text without refs
       expect(map.get('e1')?.name).toBe('Welcome');
       expect(map.get('e2')?.name).toBe('Login');
       expect(map.get('e3')?.name).toBe('Sign up');
+    });
+  });
+
+  describe('if_else export', () => {
+    it('should export if_else as real if/else in TypeScript', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          { tool: 'playwright_navigate', args: { url: 'https://example.com' } },
+          {
+            tool: 'if_else',
+            args: {},
+            condition: { type: 'text', selector: 'input[name=备注]', expected: '', invert: true },
+            then: [
+              { tool: 'playwright_fill', args: { selector: 'input[name=备注]', value: '已有值-修改' }, element: { placeholder: '请输入备注' } },
+            ],
+            else: [
+              { tool: 'playwright_fill', args: { selector: 'input[name=备注]', value: '空值-填写' }, element: { placeholder: '请输入备注' } },
+            ],
+          },
+        ],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      expect(tsCode).toContain('if (');
+      expect(tsCode).toContain('} else {');
+      expect(tsCode).toContain('已有值-修改');
+      expect(tsCode).toContain('空值-填写');
+      // 条件应使用 locator 方法而非 expect
+      expect(tsCode).toContain('.textContent()');
+      // 空字符串条件用 trim() === '' 而非 .includes()
+      expect(tsCode).toContain("trim() === ''");
+    });
+
+    it('should export if_else as real if/else in Python', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          { tool: 'playwright_navigate', args: { url: 'https://example.com' } },
+          {
+            tool: 'if_else',
+            args: {},
+            condition: { type: 'visible', selector: '.modal' },
+            then: [
+              { tool: 'playwright_click', args: { selector: '.modal .close' } },
+            ],
+            else: [
+              { tool: 'playwright_click', args: { selector: '.open-btn' } },
+            ],
+          },
+        ],
+      };
+
+      const pyCode = generatePlaywrightScript(flow, 'py');
+      expect(pyCode).toContain('if await');
+      expect(pyCode).toContain('is_visible()');
+      expect(pyCode).toContain('else:');
+      expect(pyCode).toContain('.close');
+      expect(pyCode).toContain('.open-btn');
+    });
+
+    it('should handle if_else with invert condition', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          {
+            tool: 'if_else',
+            args: {},
+            condition: { type: 'text', expected: '已存在', invert: true },
+            then: [
+              { tool: 'playwright_fill', args: { selector: 'input', value: 'new' } },
+            ],
+            else: [],
+          },
+        ],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      expect(tsCode).toContain('!(');
+      const pyCode = generatePlaywrightScript(flow, 'py');
+      expect(pyCode).toContain('not (');
+    });
+
+    it('should handle if_else with only then branch (no else)', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          {
+            tool: 'if_else',
+            args: {},
+            condition: { type: 'visible', selector: '.warning' },
+            then: [
+              { tool: 'playwright_click', args: { selector: '.dismiss' } },
+            ],
+          },
+        ],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      expect(tsCode).toContain('if (');
+      expect(tsCode).toContain('.dismiss');
+      expect(tsCode).not.toContain('} else {');
+
+      const pyCode = generatePlaywrightScript(flow, 'py');
+      expect(pyCode).toContain('if await');
+      expect(pyCode).not.toContain('else:');
+    });
+  });
+
+  describe('upload file export', () => {
+    it('should lift upload path to top-level variable in TypeScript', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          { tool: 'playwright_navigate', args: { url: 'https://example.com/upload' } },
+          { tool: 'playwright_upload_file', args: { selector: 'input[type=file]', filePath: 'D:\\docs\\report.pdf' } },
+        ],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      // 顶部应有变量声明
+      expect(tsCode).toContain('const uploadFile1');
+      expect(tsCode).toContain('D:\\docs\\report.pdf');
+      // 调用处应使用变量名而非裸路径
+      expect(tsCode).toContain('setInputFiles(uploadFile1)');
+      expect(tsCode).not.toContain('setInputFiles("D:');
+    });
+
+    it('should lift upload path to top-level variable in Python', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          { tool: 'playwright_navigate', args: { url: 'https://example.com/upload' } },
+          { tool: 'playwright_upload_file', args: { selector: 'input[type=file]', filePath: 'D:\\docs\\report.pdf' } },
+        ],
+      };
+
+      const pyCode = generatePlaywrightScript(flow, 'py');
+      expect(pyCode).toContain('upload_file_1 = r');
+      expect(pyCode).toContain('D:\\docs\\report.pdf');
+      expect(pyCode).toContain('set_input_files(upload_file_1)');
+      expect(pyCode).not.toContain('set_input_files("D:');
+    });
+
+    it('should deduplicate same upload path', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          { tool: 'playwright_upload_file', args: { selector: 'input[type=file]', filePath: 'D:\\docs\\a.pdf' } },
+          { tool: 'playwright_click', args: { selector: '.submit' } },
+          { tool: 'playwright_upload_file', args: { selector: 'input[type=file]', filePath: 'D:\\docs\\a.pdf' } },
+        ],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      // 同一路径只应有一个变量声明
+      const matches = tsCode.match(/const uploadFile1/g) || [];
+      expect(matches.length).toBe(1);
+    });
+
+    it('should assign different vars for different upload paths', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          { tool: 'playwright_upload_file', args: { selector: 'input[type=file]', filePath: 'D:\\docs\\a.pdf' } },
+          { tool: 'playwright_upload_file', args: { selector: 'input[type=file]', filePath: 'D:\\docs\\b.pdf' } },
+        ],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      expect(tsCode).toContain('const uploadFile1');
+      expect(tsCode).toContain('const uploadFile2');
+      expect(tsCode).toContain('setInputFiles(uploadFile1)');
+      expect(tsCode).toContain('setInputFiles(uploadFile2)');
+    });
+
+    it('should lift upload path even inside if_else', () => {
+      const flow: Flow = {
+        ...sampleFlow,
+        steps: [
+          {
+            tool: 'if_else',
+            args: {},
+            condition: { type: 'visible', selector: '.upload-area' },
+            then: [
+              { tool: 'playwright_upload_file', args: { selector: 'input[type=file]', filePath: 'D:\\docs\\inner.pdf' } },
+            ],
+            else: [],
+          },
+        ],
+      };
+
+      const tsCode = generatePlaywrightScript(flow, 'ts');
+      // 路径变量仍应在顶部声明
+      expect(tsCode).toContain('const uploadFile1');
+      expect(tsCode).toContain('D:\\docs\\inner.pdf');
     });
   });
 });

@@ -101,6 +101,9 @@ export class AgentLoop {
   // ─── Snapshot 元素缓存（用于记忆中的稳定定位器） ──────
   private snapshotRefMap: Map<string, FlowElementInfo> = new Map();
 
+  // ─── 重试追踪器：同一选择器连续失败次数 ──────
+  private retryTracker: Map<string, number> = new Map();
+
   constructor(
     provider: LLMProvider,
     mcpManager: MCPManager,
@@ -127,6 +130,7 @@ export class AgentLoop {
     this.taskToolDetails = [];
     this.taskFailedSteps = [];
     this.taskToolCount = 0;
+    this.retryTracker.clear();
     this.taskHasError = false;
     this.taskErrorSummary = '';
     this.taskDomain = '';
@@ -418,16 +422,36 @@ export class AgentLoop {
         lastDetail.ok = !isError;
 
         // 为交互工具附加元素信息（从 snapshot 缓存中查找）
-        if (tc.name.match(/click|fill|type/) && tc.input.ref) {
-          const elem = this.snapshotRefMap.get(String(tc.input.ref));
-          if (elem) {
-            lastDetail.element = elem;
-            // 用稳定定位器替换动态 ref，使记忆回放更可靠
-            const stableLocator = elem.placeholder || (elem.role && elem.name ? `${elem.role} "${elem.name}"` : '') || elem.ariaLabel || '';
-            if (stableLocator) {
-              const valuePart = tc.input.value ? ` value="${String(tc.input.value).slice(0, 30)}"` : '';
-              const textPart = tc.input.text ? ` "${String(tc.input.text).slice(0, 30)}"` : '';
-              lastDetail.args = stableLocator + valuePart + textPart;
+        if (tc.name.match(/click|fill|type/)) {
+          if (tc.input.ref) {
+            const elem = this.snapshotRefMap.get(String(tc.input.ref));
+            if (elem) {
+              lastDetail.element = elem;
+              // 用稳定定位器替换动态 ref，使记忆回放更可靠
+              const stableLocator = elem.placeholder || (elem.role && elem.name ? `${elem.role} "${elem.name}"` : '') || elem.ariaLabel || '';
+              if (stableLocator) {
+                const valuePart = tc.input.value ? ` value="${String(tc.input.value).slice(0, 30)}"` : '';
+                const textPart = tc.input.text ? ` "${String(tc.input.text).slice(0, 30)}"` : '';
+                lastDetail.args = stableLocator + valuePart + textPart;
+              }
+            }
+          }
+
+          // 兜底：当 ref 查找没有结果时，从 MCP 结果文本中解析稳定选择器
+          if (!isError && !lastDetail.element) {
+            const fillMatch = resultText.match(/^Filled\s+(.+?)\s+with:/);
+            const clickMatch = resultText.match(/^Clicked element:\s*(.+)/);
+            const typeMatch = resultText.match(/^Typed\s+".*?"\s+into\s+(.+)/);
+            const stableSelector = (fillMatch || clickMatch || typeMatch)?.[1]?.trim();
+            if (stableSelector) {
+              lastDetail.args = stableSelector + (tc.input.value ? ` value="${String(tc.input.value).slice(0, 30)}"` : '') + (tc.input.text ? ` "${String(tc.input.text).slice(0, 30)}"` : '');
+              // 提取元素属性
+              const info: Record<string, string> = {};
+              const tagMatch = stableSelector.match(/^(\w+)/);
+              if (tagMatch) info.tag = tagMatch[1];
+              const phMatch = stableSelector.match(/\[placeholder="([^"]+)"\]/);
+              if (phMatch) info.placeholder = phMatch[1];
+              if (Object.keys(info).length > 0) lastDetail.element = info as any;
             }
           }
         }
@@ -446,6 +470,20 @@ export class AgentLoop {
         if (isError) {
           this.taskHasError = true;
           this.taskErrorSummary = `${tc.name}: ${resultText.slice(0, 80)}`;
+        }
+
+        // ── 重试追踪：同一选择器连续失败 2 次后注入警告 ──
+        const selectorKey = tc.input.selector || tc.input.ref || tc.name;
+        if (isError) {
+          const count = (this.retryTracker.get(selectorKey) || 0) + 1;
+          this.retryTracker.set(selectorKey, count);
+          if (count >= 2) {
+            const warning = `[警告] 选择器 "${selectorKey}" 已连续失败 ${count} 次。请换一种方法：用 assert_visible 检查元素状态，或用 evaluate 直接操作 DOM，或换用其他选择器。不要重复相同的操作。`;
+            this.messages.push({ role: 'user', content: warning });
+          }
+        } else {
+          // 成功则重置计数
+          this.retryTracker.delete(selectorKey);
         }
 
         callbacks.onToolResult?.(tc.name, truncateForUI(resultText), isError);
@@ -534,6 +572,24 @@ export class AgentLoop {
     // 拦截内置 write_file 工具（直接写本地文件）
     if (name === 'write_file') {
       return this.handleWriteFile(input);
+    }
+
+    // 拦截内置 dblclick 工具（通过 evaluate 实现双击）
+    if (name === 'dblclick') {
+      return this.handleDblclick(input);
+    }
+
+    // 拦截内置断言工具
+    if (name === 'assert_text') {
+      return this.handleAssertText(input);
+    }
+    if (name === 'assert_visible') {
+      return this.handleAssertVisible(input);
+    }
+
+    // 拦截内置 if_else 工具（条件分支）
+    if (name === 'if_else') {
+      return this.handleIfElse(input);
     }
 
     try {
@@ -626,6 +682,185 @@ export class AgentLoop {
         isError: true,
       };
     }
+  }
+
+  /**
+   * 双击元素（通过 MCP playwright_evaluate 实现）
+   * 执行后检查是否有弹窗/对话框出现，提供更好的反馈
+   */
+  private async handleDblclick(
+    input: Record<string, any>,
+  ): Promise<{ resultText: string; isError: boolean }> {
+    const selector = input.selector as string;
+    if (!selector) {
+      return { resultText: '错误: selector 不能为空', isError: true };
+    }
+    try {
+      const result = await this.mcpManager.callTool('playwright_evaluate', {
+        script: `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return 'Element not found: ' + ${JSON.stringify(selector)};
+          const opts = { bubbles: true, cancelable: true, view: window };
+          el.dispatchEvent(new MouseEvent('dblclick', opts));
+          // 如果匹配到 td/th，同时双击父行 tr（表格组件常见模式）
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'td' || tag === 'th') {
+            const row = el.closest('tr');
+            if (row && row !== el) row.dispatchEvent(new MouseEvent('dblclick', opts));
+          }
+          // 等待一小段时间后检查是否有弹窗出现
+          return new Promise(resolve => {
+            setTimeout(() => {
+              const dialogs = document.querySelectorAll('.el-dialog, .el-overlay, .modal, [role="dialog"], .vxe-modal, .ant-modal');
+              const visibleDialogs = Array.from(dialogs).filter(d => {
+                const style = window.getComputedStyle(d);
+                return style.display !== 'none' && style.visibility !== 'hidden';
+              });
+              const dialogInfo = visibleDialogs.length > 0
+                ? '弹窗已打开: ' + visibleDialogs.map(d => d.className.slice(0, 30)).join(', ')
+                : '未检测到弹窗';
+              resolve('Double-clicked: ' + ${JSON.stringify(selector)} + ' (' + el.tagName + ') -> ' + dialogInfo);
+            }, 500);
+          });
+        })()`,
+      });
+      const text = result?.content?.[0]?.text || '';
+      if (text.includes('not found')) {
+        return { resultText: text, isError: true };
+      }
+      return { resultText: text, isError: false };
+    } catch (error: any) {
+      return { resultText: `双击失败: ${error.message}`, isError: true };
+    }
+  }
+
+  /**
+   * 断言文本内容
+   */
+  private async handleAssertText(
+    input: Record<string, any>,
+  ): Promise<{ resultText: string; isError: boolean }> {
+    const { selector, expected, invert } = input as { selector?: string; expected: string; invert?: boolean };
+    try {
+      const script = selector
+        ? `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el ? el.textContent : ''; })()`
+        : `(() => document.body.innerText)`;
+      const result = await this.mcpManager.callTool('playwright_evaluate', { script });
+      const pageText = result?.content?.[0]?.text || '';
+      const found = pageText.includes(expected);
+      if (found !== !!invert) {
+        return { resultText: `断言通过: ${invert ? '不包含' : '包含'} "${expected}"`, isError: false };
+      }
+      return { resultText: `断言失败: 页面${invert ? '包含' : '不包含'} "${expected}"`, isError: false };
+    } catch (error: any) {
+      return { resultText: `断言执行出错: ${error.message}`, isError: true };
+    }
+  }
+
+  /**
+   * 断言元素可见
+   */
+  private async handleAssertVisible(
+    input: Record<string, any>,
+  ): Promise<{ resultText: string; isError: boolean }> {
+    const selector = input.selector as string;
+    if (!selector) {
+      return { resultText: '错误: selector 不能为空', isError: true };
+    }
+    try {
+      const result = await this.mcpManager.callTool('playwright_evaluate', {
+        script: `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return 'not_found'; return el.offsetParent !== null ? 'visible' : 'hidden'; })()`,
+      });
+      const text = result?.content?.[0]?.text || '';
+      if (text.includes('visible')) {
+        return { resultText: `断言通过: ${selector} 可见`, isError: false };
+      }
+      if (text.includes('not_found')) {
+        return { resultText: `断言失败: ${selector} 元素不存在`, isError: false };
+      }
+      return { resultText: `断言失败: ${selector} 不可见`, isError: false };
+    } catch (error: any) {
+      return { resultText: `断言执行出错: ${error.message}`, isError: true };
+    }
+  }
+
+  /**
+   * 处理 if_else 工具调用（条件分支）
+   * 求值条件，按结果选 then/else，循环执行子步骤
+   */
+  private async handleIfElse(
+    input: Record<string, any>,
+  ): Promise<{ resultText: string; isError: boolean }> {
+    const { condition, then: thenSteps, else: elseSteps } = input as {
+      condition: { type: string; selector?: string; expected?: string; invert?: boolean };
+      then: Array<{ tool: string; args: Record<string, any> }>;
+      else?: Array<{ tool: string; args: Record<string, any> }>;
+    };
+
+    if (!condition || !thenSteps || !Array.isArray(thenSteps)) {
+      return { resultText: '错误: if_else 需要 condition 和 then 数组', isError: true };
+    }
+
+    // 求值条件（复用 assert 的 evaluate 逻辑）
+    let conditionResult = false;
+    try {
+      if (condition.type === 'visible') {
+        const sel = condition.selector || '';
+        if (!sel) {
+          return { resultText: '错误: visible 条件需要 selector', isError: true };
+        }
+        const result = await this.mcpManager.callTool('playwright_evaluate', {
+          script: `(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return 'not_found'; return el.offsetParent !== null ? 'visible' : 'hidden'; })()`,
+        });
+        const text = result?.content?.[0]?.text || '';
+        conditionResult = text.includes('visible');
+      } else {
+        // text 模式
+        const sel = condition.selector || '';
+        const expected = condition.expected || '';
+        const script = sel
+          ? `(() => { const el = document.querySelector(${JSON.stringify(sel)}); return el ? el.textContent : ''; })()`
+          : `(() => document.body.innerText)`;
+        const result = await this.mcpManager.callTool('playwright_evaluate', { script });
+        const pageText = result?.content?.[0]?.text || '';
+        conditionResult = pageText.includes(expected);
+      }
+
+      if (condition.invert) conditionResult = !conditionResult;
+    } catch (error: any) {
+      return { resultText: `条件求值失败: ${error.message}`, isError: true };
+    }
+
+    // 选择分支
+    const branch = conditionResult ? thenSteps : (elseSteps || []);
+    const branchName = conditionResult ? 'then' : 'else';
+
+    // 执行子步骤
+    const results: string[] = [];
+    for (let i = 0; i < branch.length; i++) {
+      const step = branch[i];
+      try {
+        const r = await this.executeToolCall(step.tool, step.args);
+        results.push(`[${i + 1}] ${step.tool} -> ${r.isError ? '[错误] ' : ''}${r.resultText.slice(0, 60)}`);
+        if (r.isError) {
+          return {
+            resultText: `if_else (${branchName}): 条件=${conditionResult}, 第${i + 1}步失败\n${results.join('\n')}`,
+            isError: false, // 分支内的失败不算整体失败，让 LLM 决定下一步
+          };
+        }
+      } catch (error: any) {
+        results.push(`[${i + 1}] ${step.tool} -> 异常: ${error.message}`);
+        return {
+          resultText: `if_else (${branchName}): 条件=${conditionResult}, 第${i + 1}步异常\n${results.join('\n')}`,
+          isError: false,
+        };
+      }
+    }
+
+    return {
+      resultText: `if_else (${branchName}): 条件=${conditionResult}, 执行${branch.length}步\n${results.join('\n')}`,
+      isError: false,
+    };
   }
 
   /**
@@ -750,6 +985,121 @@ export class AgentLoop {
             },
           },
           required: ['filename', 'content'],
+        },
+      });
+
+      // 追加内置 dblclick 工具（MCP 没有原生双击，用 evaluate 模拟）
+      mcpTools.push({
+        name: 'dblclick',
+        description: '双击页面元素。当需要双击打开弹窗、编辑单元格等场景时使用此工具，不要用 evaluate 模拟双击。',
+        input_schema: {
+          type: 'object' as const,
+          properties: {
+            selector: {
+              type: 'string',
+              description: 'CSS 选择器，如 ".el-table__row:first-child"、"button.edit"',
+            },
+          },
+          required: ['selector'],
+        },
+      });
+
+      // 追加内置断言工具
+      mcpTools.push({
+        name: 'assert_text',
+        description: '断言页面或指定元素包含/不包含某段文本。用于验证操作结果（如搜索后是否出现某条记录）。',
+        input_schema: {
+          type: 'object' as const,
+          properties: {
+            selector: {
+              type: 'string',
+              description: '可选。CSS 选择器，指定时只检查该元素文本，不指定则检查整个页面',
+            },
+            expected: {
+              type: 'string',
+              description: '期望包含的文本',
+            },
+            invert: {
+              type: 'boolean',
+              description: '可选。为 true 时断言不包含该文本',
+            },
+          },
+          required: ['expected'],
+        },
+      });
+
+      mcpTools.push({
+        name: 'assert_visible',
+        description: '断言指定 CSS 选择器的元素在页面上可见。用于验证弹窗、下拉框等是否已打开。',
+        input_schema: {
+          type: 'object' as const,
+          properties: {
+            selector: {
+              type: 'string',
+              description: 'CSS 选择器，如 ".el-dialog"、".modal"',
+            },
+          },
+          required: ['selector'],
+        },
+      });
+
+      // 追加内置 if_else 工具（条件分支，导出为真正的 if/else）
+      mcpTools.push({
+        name: 'if_else',
+        description: '条件分支工具。当任务包含条件判断（如"如果有值则修改，如果没有则填写"）时，用此工具一次性给出条件和两个分支的子步骤。子步骤只能用 fill/click/type/dblclick/upload 等动作类工具。',
+        input_schema: {
+          type: 'object' as const,
+          properties: {
+            condition: {
+              type: 'object',
+              description: '判断条件',
+              properties: {
+                type: {
+                  type: 'string',
+                  enum: ['text', 'visible'],
+                  description: 'text: 检查文本包含; visible: 检查元素可见',
+                },
+                selector: {
+                  type: 'string',
+                  description: '可选。CSS 选择器，不传则查整页（text 模式）',
+                },
+                expected: {
+                  type: 'string',
+                  description: 'text 模式的期望文本',
+                },
+                invert: {
+                  type: 'boolean',
+                  description: '可选。为 true 时取反',
+                },
+              },
+              required: ['type'],
+            },
+            then: {
+              type: 'array',
+              description: '条件成立时执行的子步骤',
+              items: {
+                type: 'object',
+                properties: {
+                  tool: { type: 'string', description: '工具名' },
+                  args: { type: 'object', description: '工具参数' },
+                },
+                required: ['tool', 'args'],
+              },
+            },
+            else: {
+              type: 'array',
+              description: '条件不成立时执行的子步骤',
+              items: {
+                type: 'object',
+                properties: {
+                  tool: { type: 'string', description: '工具名' },
+                  args: { type: 'object', description: '工具参数' },
+                },
+                required: ['tool', 'args'],
+              },
+            },
+          },
+          required: ['condition', 'then'],
         },
       });
 

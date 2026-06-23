@@ -13,8 +13,9 @@ import { createLLMProvider, type LLMProvider, type Tool } from './agent/llm-prov
 import { AgentLoop } from './agent/loop.js';
 import type { AgentCallbacks, AgentCompletionSummary } from './agent/loop.js';
 import { getConfigLoader } from './config/loader.js';
-import { parseSnapshotRefs, generatePlaywrightScript, type FlowStep, type Flow, type FlowElementInfo } from './flows/manager.js';
+import { parseSnapshotRefs, generatePlaywrightScript, parseScriptError, type FlowStep, type Flow, type FlowElementInfo } from './flows/manager.js';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { execSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -99,7 +100,32 @@ function autoRestoreSession(): ChatMessage[] {
   return messages || [];
 }
 
-// ─── 导出代码生成 ────
+// ─── 稳定选择器提取 ────
+
+/** 从 MCP 工具结果文本中提取稳定选择器（替代动态 ID） */
+function extractStableSelector(result: string): string | null {
+  const fillMatch = result.match(/^Filled\s+(.+?)\s+with:/);
+  if (fillMatch) return fillMatch[1].trim();
+  const clickMatch = result.match(/^Clicked element:\s*(.+)/);
+  if (clickMatch) return clickMatch[1].trim();
+  const typeMatch = result.match(/^Typed\s+".*?"\s+into\s+(.+)/);
+  if (typeMatch) return typeMatch[1].trim();
+  return null;
+}
+
+/** 从选择器字符串中提取元素属性（用于导出脚本的稳定定位器） */
+function extractElementInfo(selector: string): FlowElementInfo | undefined {
+  const info: FlowElementInfo = {};
+  const tagMatch = selector.match(/^(\w+)/);
+  if (tagMatch) info.tag = tagMatch[1];
+  const phMatch = selector.match(/\[placeholder="([^"]+)"\]/);
+  if (phMatch) info.placeholder = phMatch[1];
+  const textMatch = selector.match(/\[text="([^"]+)"\]/);
+  if (textMatch) info.text = textMatch[1];
+  const roleTextMatch = selector.match(/^(\w+):has-text\("(.+?)"\)$/);
+  if (roleTextMatch) { info.role = roleTextMatch[1]; info.name = roleTextMatch[2]; }
+  return Object.keys(info).length > 0 ? info : undefined;
+}
 
 // ─── App 组件 ────
 
@@ -222,10 +248,16 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
         setSteps(currentSteps);
         setAction(`${name}...`);
         // 记录到工具调用栈（用于 /save 和 /undo），附带元素信息
-        const step: FlowStep = { tool: name, args: toolInput };
+        const step: FlowStep = { tool: name, args: { ...toolInput } };
         if (name.match(/click|fill|type/) && toolInput.ref) {
           const elem = snapshotRefMap.current.get(String(toolInput.ref));
           if (elem) step.element = elem;
+        }
+        // if_else: 把 condition/then/else 一并存入 FlowStep
+        if (name === 'if_else') {
+          step.condition = toolInput.condition;
+          step.then = toolInput.then;
+          step.else = toolInput.else;
         }
         toolCallStack.current.push(step);
         actionUndoStack.current.push(step);
@@ -241,6 +273,22 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
           const refs = parseSnapshotRefs(resultText);
           if (refs.size > 0) {
             snapshotRefMap.current = refs;
+          }
+        }
+
+        // 核心修复：从 MCP 结果文本中提取稳定选择器，替换动态 ID
+        // MCP 返回类似 "Filled input[placeholder=\"...\"] with: value" 的文本
+        if (!isError && name.match(/click|fill|type/)) {
+          const lastStep = toolCallStack.current[toolCallStack.current.length - 1];
+          if (lastStep && lastStep.tool === name) {
+            const stableSelector = extractStableSelector(resultText);
+            if (stableSelector) {
+              lastStep.args.selector = stableSelector;
+              const elemInfo = extractElementInfo(stableSelector);
+              if (elemInfo && !lastStep.element) {
+                lastStep.element = elemInfo;
+              }
+            }
           }
         }
       },
@@ -306,23 +354,75 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       if (streaming) { addMsg({ role: 'system', content: '正在执行其他任务，请稍后' }); return; }
       const flow = loadFlowFromDisk(config, name);
       if (!flow) { addMsg({ role: 'system', content: `流程 "${name}" 不存在` }); return; }
-      const REPLAY_SKIP = new Set(['todo_write', 'todo_read', 'playwright_visible_html', 'playwright_snapshot', 'playwright_visible_text']);
+      const REPLAY_SKIP = new Set(['todo_write', 'todo_read', 'playwright_visible_html', 'playwright_snapshot', 'playwright_visible_text', 'write_file']);
       const replaySteps = flow.steps.filter(s => !REPLAY_SKIP.has(s.tool));
       addMsg({ role: 'system', content: `开始回放 "${name}" (${replaySteps.length} 步)...` });
       setStreaming(true);
       let ok = 0, fail = 0;
-      for (let i = 0; i < replaySteps.length; i++) {
-        const step = replaySteps[i];
-        setAction(`回放 ${i + 1}/${replaySteps.length}: ${step.tool}`);
-        try {
+
+      // 单步执行辅助函数（供 if_else 子步骤复用）
+      const runStep = async (step: FlowStep, label: string): Promise<{ brief: string; success: boolean }> => {
+        if (step.tool === 'assert_visible') {
+          const result = await mcpManager.callTool('playwright_evaluate', {
+            script: `(() => { const el = document.querySelector(${JSON.stringify(step.args.selector)}); return el ? (el.offsetParent !== null ? 'visible' : 'hidden') : 'not_found'; })()`
+          });
+          const text = result?.content?.[0]?.text || '';
+          if (text.includes('visible')) return { brief: `✓ ${step.args.selector} 可见`, success: true };
+          return { brief: `✗ ${step.args.selector} 不可见`, success: false };
+        } else if (step.tool === 'assert_text') {
+          const script = step.args.selector
+            ? `(() => { const el = document.querySelector(${JSON.stringify(step.args.selector)}); return el ? el.textContent : ''; })()`
+            : `(() => document.body.innerText)`;
+          const result = await mcpManager.callTool('playwright_evaluate', { script });
+          const pageText = result?.content?.[0]?.text || '';
+          const found = pageText.includes(step.args.expected);
+          const inverted = step.args.invert;
+          if (found !== inverted) return { brief: `✓ ${inverted ? '不包含' : '包含'} "${step.args.expected}"`, success: true };
+          return { brief: `✗ ${inverted ? '不应包含但包含' : '未找到'} "${step.args.expected}"`, success: false };
+        } else if (step.tool === 'if_else' && step.condition) {
+          // 回放 if_else: 求值条件，选分支，顺序回放子步骤
+          let condResult = false;
+          if (step.condition.type === 'visible') {
+            const sel = step.condition.selector || '';
+            const result = await mcpManager.callTool('playwright_evaluate', {
+              script: `(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return 'not_found'; return el.offsetParent !== null ? 'visible' : 'hidden'; })()`
+            });
+            condResult = (result?.content?.[0]?.text || '').includes('visible');
+          } else {
+            const sel = step.condition.selector || '';
+            const script = sel
+              ? `(() => { const el = document.querySelector(${JSON.stringify(sel)}); return el ? el.textContent : ''; })()`
+              : `(() => document.body.innerText)`;
+            const result = await mcpManager.callTool('playwright_evaluate', { script });
+            condResult = (result?.content?.[0]?.text || '').includes(step.condition.expected || '');
+          }
+          if (step.condition.invert) condResult = !condResult;
+          const branch = condResult ? (step.then || []) : (step.else || []);
+          const branchName = condResult ? 'then' : 'else';
+          addMsg({ role: 'system', content: `  ${label} if_else (${branchName}): 条件=${condResult}, ${branch.length}步` });
+          for (let j = 0; j < branch.length; j++) {
+            const r = await runStep(branch[j], `${label}.${j + 1}`);
+            addMsg({ role: 'system', content: `  ${label}.${j + 1} ${branch[j].tool} -> ${r.brief}` });
+            if (!r.success) return { brief: `分支${branchName}第${j + 1}步失败`, success: false };
+          }
+          return { brief: `if_else (${branchName}) 完成`, success: true };
+        } else {
           const result = await mcpManager.callTool(step.tool, step.args);
           let brief = '';
           if (result?.content && Array.isArray(result.content)) {
             brief = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
           }
-          brief = brief.length > 80 ? brief.slice(0, 80) + '...' : brief;
-          addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> ${brief}` });
-          ok++;
+          return { brief: brief.length > 80 ? brief.slice(0, 80) + '...' : brief, success: true };
+        }
+      };
+
+      for (let i = 0; i < replaySteps.length; i++) {
+        const step = replaySteps[i];
+        setAction(`回放 ${i + 1}/${replaySteps.length}: ${step.tool}`);
+        try {
+          const r = await runStep(step, `${i + 1}`);
+          addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> ${r.brief}` });
+          if (r.success) ok++; else { fail++; }
         } catch (e: any) {
           addMsg({ role: 'system', content: `  [${i + 1}] ${step.tool} -> [错误] ${e.message}` });
           fail++;
@@ -334,18 +434,108 @@ export function App({ config, mcpManager, memoryManager }: AppProps) {
       addMsg({ role: 'system', content: `回放完成: ${ok} 成功${fail > 0 ? `, ${fail} 失败` : ''}` });
     },
 
-    export: (name: string, lang: string) => {
+    export: async (name: string, lang: string) => {
       const flow = loadFlowFromDisk(config, name);
       if (!flow) { addMsg({ role: 'system', content: `流程 "${name}" 不存在` }); return; }
-      const code = generatePlaywrightScript(flow, lang);
+
+      setStreaming(true);
+      setAction('回测中...');
+
       const ext = lang === 'py' ? 'py' : 'ts';
       const outPath = join(getFlowsDir(config), `${name}.${ext}`);
-      try {
-        writeFileSync(outPath, code, 'utf-8');
-        addMsg({ role: 'system', content: `已导出 ${lang} 脚本: ${outPath}\n${flow.steps.length} 步` });
-      } catch (e: any) {
-        addMsg({ role: 'system', content: `导出失败: ${e.message}` });
+      const MAX_FIX_ATTEMPTS = 3;
+      let currentCode = generatePlaywrightScript(flow, lang);
+
+      // 写入初始脚本
+      writeFileSync(outPath, currentCode, 'utf-8');
+
+      for (let attempt = 0; attempt <= MAX_FIX_ATTEMPTS; attempt++) {
+        setAction(`回测中... (${attempt + 1}/${MAX_FIX_ATTEMPTS + 1})`);
+
+        try {
+          const cmd = lang === 'py' ? `python "${outPath}"` : `npx tsx "${outPath}"`;
+          execSync(cmd, { timeout: 60000, stdio: 'pipe', encoding: 'utf-8' });
+          // 成功
+          setAction('');
+          setStreaming(false);
+          addMsg({ role: 'system', content: `回测通过，脚本保存成功: ${outPath}` });
+          return;
+        } catch (runErr: any) {
+          const stderr = runErr.stderr || runErr.message || '';
+
+          // 最后一次尝试失败
+          if (attempt >= MAX_FIX_ATTEMPTS) {
+            setAction('');
+            setStreaming(false);
+            addMsg({ role: 'system', content: `回测 ${MAX_FIX_ATTEMPTS + 1} 次未通过，脚本已保存但存在问题:\n${stderr.slice(0, 300)}` });
+            // 记录到记忆
+            const parsed = parseScriptError(stderr);
+            if (parsed) {
+              const navStep = flow.steps.find(s => s.tool.includes('navigate') && s.args.url);
+              const domain = navStep ? (() => { try { return new URL(navStep.args.url).hostname; } catch { return ''; } })() : '';
+              memoryManager.recordSelectorFailure(parsed.selector, parsed.error, parsed.fix, domain || undefined);
+            }
+            return;
+          }
+
+          setAction(`AI 修复中... (${attempt + 1}/${MAX_FIX_ATTEMPTS})`);
+
+          // 用 AI 修复脚本（利用当前上下文）
+          if (!llmRef.current) {
+            setAction('');
+            setStreaming(false);
+            addMsg({ role: 'system', content: '未配置 AI，无法自动修复，脚本已保存' });
+            return;
+          }
+
+          try {
+            const fixPrompt = `以下 Playwright ${lang} 脚本运行报错，请修复。只输出修复后的完整脚本代码，不要其他解释。
+
+脚本:
+${currentCode}
+
+错误:
+${stderr.slice(0, 500)}
+
+要求:
+1. 只输出代码，不要 markdown 代码块
+2. 修复选择器问题（如 strict mode violation 加 .first()）
+3. 修复超时问题（增加等待或检查元素可见性）
+4. 保持原有业务逻辑不变`;
+
+            let fixedCode = '';
+            const fixStream = llmRef.current.createMessage({
+              model: config.model.default,
+              messages: [
+                { role: 'system', content: '你是 Playwright 脚本修复专家。只输出修复后的完整 Python/TypeScript 脚本代码，不要任何解释。' },
+                { role: 'user', content: fixPrompt },
+              ],
+              stream: true,
+            });
+
+            for await (const event of fixStream) {
+              if (event.type === 'text') fixedCode += event.content || '';
+            }
+
+            // 清理代码（去掉 markdown 代码块标记）
+            fixedCode = fixedCode.replace(/^```(?:python|typescript|py|ts)?\s*\n?/m, '').replace(/\n?```\s*$/m, '').trim();
+
+            if (fixedCode && fixedCode.length > 50) {
+              currentCode = fixedCode;
+              writeFileSync(outPath, currentCode, 'utf-8');
+            } else {
+              // AI 没给出有效修复，跳过
+              continue;
+            }
+          } catch (fixErr: any) {
+            // AI 修复出错，跳过本次
+            continue;
+          }
+        }
       }
+
+      setAction('');
+      setStreaming(false);
     },
 
     delete: (name: string) => {

@@ -1,7 +1,7 @@
 {
   "name": "pwcode",
   "version": "1.0.0",
-  "description": "AI 浏览器自动化 CLI 工具 - 像 Claude Code 一样操控浏览器",
+  "description": "AI 浏览器自动化 CLI 工具",
   "type": "module",
   "main": "dist/index.js",
   "bin": {

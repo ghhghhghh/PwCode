@@ -529,6 +529,36 @@ ${skill.steps.map((s, i) => `  ${i + 1}. ${s}`).join('\n')}
     return `"${input}" -> ${status} ${toolInfo}${errorInfo}`;
   }
 
+  /**
+   * 记录选择器失败教训（供导出脚本运行失败后调用）
+   * 存入情景记忆，下次 AI 在 <experience> 中看到会避开坏选择器
+   */
+  recordSelectorFailure(
+    badSelector: string,
+    error: string,
+    fix: string,
+    domain?: string,
+  ): void {
+    const episodic: EpisodicMemory = {
+      id: `selector_${Date.now()}`,
+      summary: `选择器失败: ${badSelector} -> ${error.slice(0, 60)}`,
+      keywords: ['选择器', 'selector', badSelector.replace(/[^a-zA-Z0-9_\-.]/g, '')],
+      result: 'failure',
+      duration: 0,
+      tool_count: 0,
+      domain: domain || '',
+      error_info: `选择器 "${badSelector}" 失败: ${error}. 修复: ${fix}`,
+      failed_steps: [{
+        name: 'selector_fix',
+        args: badSelector,
+        result: `${error}. 建议: ${fix}`,
+        ok: false,
+      }],
+      timestamp: new Date().toISOString(),
+    };
+    this.saveEpisodic(episodic);
+  }
+
   /** 生成技能名称（英文短横线风格） */
   private generateSkillName(keywords: string[]): string {
     // 优先使用有意义的关键词

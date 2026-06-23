@@ -66,7 +66,7 @@ program
       process.exit(1);
     }
     console.log(`[PwCode] 回放流程: ${flow.name} (${flow.steps.length} 步)`);
-    const REPLAY_SKIP = new Set(['todo_write', 'todo_read', 'playwright_visible_html', 'playwright_snapshot', 'playwright_visible_text']);
+    const REPLAY_SKIP = new Set(['todo_write', 'todo_read', 'playwright_visible_html', 'playwright_snapshot', 'playwright_visible_text', 'write_file']);
     const replaySteps = flow.steps.filter(s => !REPLAY_SKIP.has(s.tool));
     const mcpManager = new MCPManager(config);
     try {
@@ -79,12 +79,45 @@ program
     for (let i = 0; i < replaySteps.length; i++) {
       const step = replaySteps[i];
       try {
-        const result = await mcpManager.callTool(step.tool, step.args);
         let brief = '';
-        if (result?.content && Array.isArray(result.content)) {
-          brief = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
+
+        if (step.tool === 'assert_visible') {
+          const result = await mcpManager.callTool('playwright_evaluate', {
+            script: `(() => { const el = document.querySelector(${JSON.stringify(step.args.selector)}); return el ? (el.offsetParent !== null ? 'visible' : 'hidden') : 'not_found'; })()`
+          });
+          const text = result?.content?.[0]?.text || '';
+          if (text.includes('visible')) {
+            brief = `✓ ${step.args.selector} 可见`;
+          } else {
+            brief = `✗ ${step.args.selector} 不可见`;
+            fail++;
+            console.log(`  [${i + 1}/${replaySteps.length}] ${step.tool} -> ${brief}`);
+            continue;
+          }
+        } else if (step.tool === 'assert_text') {
+          const script = step.args.selector
+            ? `(() => { const el = document.querySelector(${JSON.stringify(step.args.selector)}); return el ? el.textContent : ''; })()`
+            : `(() => document.body.innerText)`;
+          const result = await mcpManager.callTool('playwright_evaluate', { script });
+          const pageText = result?.content?.[0]?.text || '';
+          const found = pageText.includes(step.args.expected);
+          const inverted = step.args.invert;
+          if (found !== inverted) {
+            brief = `✓ ${inverted ? '不包含' : '包含'} "${step.args.expected}"`;
+          } else {
+            brief = `✗ ${inverted ? '不应包含但包含' : '未找到'} "${step.args.expected}"`;
+            fail++;
+            console.log(`  [${i + 1}/${replaySteps.length}] ${step.tool} -> ${brief}`);
+            continue;
+          }
+        } else {
+          const result = await mcpManager.callTool(step.tool, step.args);
+          if (result?.content && Array.isArray(result.content)) {
+            brief = result.content.filter((r: any) => r.type === 'text').map((r: any) => r.text).join('\n');
+          }
+          brief = brief.length > 80 ? brief.slice(0, 80) + '...' : brief;
         }
-        brief = brief.length > 80 ? brief.slice(0, 80) + '...' : brief;
+
         console.log(`  [${i + 1}/${replaySteps.length}] ${step.tool} -> ${brief}`);
         ok++;
       } catch (e: any) {
